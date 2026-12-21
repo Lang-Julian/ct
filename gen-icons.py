@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-ct icon generator — semi-transparent PNG watermarks for terminal backgrounds.
+ct icon generator — translucent PNG watermarks for terminal backgrounds.
 
 Usage:
-    gen-icons.py --all                          Generate all pre-built icons
-    gen-icons.py --task <name> --out <path>     Generate single icon (pre-built or custom)
+    gen-icons.py --task <name> --out <path>    Generate one icon (pre-built or custom)
+    gen-icons.py --all [--dir DIR]             Generate all pre-built icons
+    gen-icons.py --refresh DIR                 Re-render icons made by an older ct
+    gen-icons.py --rgb <name>                  Print the task colour as "r;g;b"
+
+Every icon is deterministic: the same name always gives the same shape and colour.
 """
 
 import argparse
@@ -15,47 +19,63 @@ import os
 import sys
 
 try:
-    from PIL import Image, ImageDraw, ImageFont
-except ImportError:
-    print("error: Pillow required — pip install Pillow", file=sys.stderr)
-    sys.exit(1)
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont, PngImagePlugin
+except ImportError:  # --rgb works without Pillow
+    Image = None
 
-W, H = 1000, 800
-ALPHA = 65
+ICON_VERSION = "2"
+W, H = 1000, 800          # canvas; iTerm2 stretches it to the pane
+ALPHA = 65                # alpha used by the shape primitives below (only a mask now)
+SHAPE_ALPHA = 78          # final opacity of the drawing, 0-255
+LABEL_ALPHA = 92          # final opacity of the task name
+ANCHOR_X = 0.70           # watermark sits right of centre, away from left-aligned output
+ANCHOR_Y = 0.56
 
-# ─── Font handling ───────────────────────────────────────────────
+# ─── Fonts ───────────────────────────────────────────────────────
+# (path, index in a .ttc, variable-font instance) — first one present wins.
 
-_FONT_PATHS = [
-    os.path.expanduser("~/Library/Fonts/JetBrainsMonoNerdFontPropo-Bold.ttf"),
-    os.path.expanduser("~/Library/Fonts/JetBrainsMono-Bold.ttf"),
-    "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Bold.ttf",
-    "/System/Library/Fonts/Menlo.ttc",
-    "/System/Library/Fonts/Monaco.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
-    "C:/Windows/Fonts/consola.ttf",
+_LABEL_FONTS = [
+    ("/System/Library/Fonts/SFNS.ttf", 0, b"Bold"),
+    ("/System/Library/Fonts/HelveticaNeue.ttc", 1, None),
+    (os.path.expanduser("~/Library/Fonts/inter-bold.ttf"), 0, None),
+    (os.path.expanduser("~/Library/Fonts/Inter-Bold.ttf"), 0, None),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0, None),
+    ("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 0, None),
+    ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", 0, None),
+    ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0, None),
+    ("C:/Windows/Fonts/arialbd.ttf", 0, None),
 ]
 
 _font_cache = {}
 
 
-def _find_font_path():
-    for p in _FONT_PATHS:
-        if os.path.isfile(p):
-            return p
-    return None
-
-
-def _font(size):
+def _label_font(size):
     if size in _font_cache:
         return _font_cache[size]
-    path = _find_font_path()
-    f = ImageFont.truetype(path, size) if path else ImageFont.load_default()
-    _font_cache[size] = f
-    return f
+    font = None
+    for path, index, variation in _LABEL_FONTS:
+        if not os.path.isfile(path):
+            continue
+        try:
+            font = ImageFont.truetype(path, size, index=index)
+            if variation:
+                try:
+                    font.set_variation_by_name(variation)
+                except Exception:
+                    pass
+            break
+        except Exception:
+            continue
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=size)
+        except TypeError:  # Pillow < 10.1
+            font = ImageFont.load_default()
+    _font_cache[size] = font
+    return font
 
 
-# ─── Helpers ─────────────────────────────────────────────────────
+# ─── Helpers used by the shape primitives ────────────────────────
 
 def _rgba(r, g, b, a=ALPHA):
     return (r, g, b, a)
@@ -66,17 +86,17 @@ def _img():
 
 
 def _center_text(draw, text, y, color, size=42):
-    f = _font(size)
-    bb = draw.textbbox((0, 0), text, font=f)
-    draw.text(((W - (bb[2] - bb[0])) // 2, y), text, fill=color, font=f)
+    """The pre-built drawings used to caption themselves; the caption is now set by compose()."""
+    return
 
 
-def _hash_color(name):
-    """Deterministic color from task name. Same name → same color, always."""
+def hash_rgb(name):
+    """Deterministic colour from a task name. Same name → same colour, always."""
     h = int(hashlib.sha256(name.encode()).hexdigest()[:8], 16)
-    hue = (h % 360) / 360.0
-    r, g, b = colorsys.hls_to_rgb(hue, 0.5, 0.7)
+    r, g, b = colorsys.hls_to_rgb((h % 360) / 360.0, 0.5, 0.7)
     return int(r * 255), int(g * 255), int(b * 255)
+
+
 
 
 # ─── Pre-built icons ────────────────────────────────────────────
@@ -405,57 +425,66 @@ def _icon_server(d, cx, cy, c, _):
 # ─── Keyword → icon mapping ─────────────────────────────────────
 
 _KEYWORD_ICONS = {
-    ("deploy","release","ship","launch","publish"): _icon_rocket,
-    ("debug","bug","fix","patch","hotfix","issue","error"): _icon_bug,
-    ("database","db","sql","postgres","mysql","sqlite","supabase","mongo","redis","migration"): _icon_database,
-    ("api","endpoint","rest","graphql","grpc","webhook"): _icon_api,
-    ("test","qa","spec","jest","pytest","cypress","playwright","vitest","lint","check"): _icon_checkmark,
-    ("build","compile","bundle","webpack","vite","config","settings","setup","init"): _icon_gear,
-    ("design","ui","ux","css","style","theme","layout","figma","tailwind"): _icon_brush,
-    ("email","mail","outlook","smtp","inbox","newsletter"): _icon_envelope,
-    ("chat","message","slack","teams","discord","telegram","whatsapp","notify"): _icon_chat,
-    ("security","auth","login","oauth","jwt","token","password","encrypt","ssl","cert"): _icon_lock,
-    ("cloud","aws","gcp","azure","s3","lambda","vercel","netlify","heroku","cloudflare"): _icon_cloud,
-    ("docker","container","kubernetes","k8s","pod","helm","compose"): _icon_container,
-    ("git","branch","merge","rebase","commit","pr","pullrequest","github","gitlab"): _icon_branch,
-    ("monitor","dashboard","metric","grafana","log","trace","alert","analytics"): _icon_monitor,
-    ("write","blog","docs","documentation","readme","article","draft"): _icon_document,
-    ("meeting","call","zoom","standup","retro","sync","interview","demo","presentation"): _icon_phone,
-    ("research","search","explore","investigate","analyze","audit","review","discovery"): _icon_search,
-    ("money","finance","invoice","billing","payment","pricing","budget","revenue","stripe"): _icon_money,
-    ("network","dns","proxy","nginx","cdn","tunnel","vpn","firewall","routing"): _icon_network,
-    ("backup","protect","guard","waf"): _icon_shield,
-    ("schedule","timer","cron","reminder","deadline","calendar"): _icon_clock,
-    ("download","install","update","upgrade","import","fetch"): _icon_download,
-    ("fast","perf","performance","speed","optimize","cache","benchmark"): _icon_lightning,
-    ("url","link","redirect","route","sitemap"): _icon_link,
-    ("server","host","rack","vm","instance","compute"): _icon_server,
+    ("deploy", "release", "ship", "shipping", "launch", "publish", "rollout"): _icon_rocket,
+    ("debug", "bug", "bugs", "fix", "patch", "hotfix", "issue", "issues", "error", "crash"): _icon_bug,
+    ("database", "db", "sql", "postgres", "mysql", "sqlite", "supabase", "mongo", "redis", "migration", "schema"): _icon_database,
+    ("api", "endpoint", "rest", "graphql", "grpc", "webhook", "sdk"): _icon_api,
+    ("test", "tests", "qa", "spec", "jest", "pytest", "cypress", "playwright", "vitest", "lint", "check", "e2e"): _icon_checkmark,
+    ("build", "compile", "bundle", "webpack", "vite", "config", "settings", "setup", "init", "dotfiles"): _icon_gear,
+    ("design", "ui", "ux", "css", "style", "theme", "layout", "figma", "tailwind", "brand"): _icon_brush,
+    ("email", "mail", "outlook", "smtp", "inbox", "newsletter"): _icon_envelope,
+    ("chat", "message", "slack", "teams", "discord", "telegram", "whatsapp", "notify"): _icon_chat,
+    ("security", "auth", "login", "oauth", "jwt", "token", "password", "encrypt", "ssl", "cert", "secrets"): _icon_lock,
+    ("cloud", "aws", "gcp", "azure", "s3", "lambda", "vercel", "netlify", "heroku", "cloudflare"): _icon_cloud,
+    ("docker", "container", "kubernetes", "k8s", "pod", "helm", "compose"): _icon_container,
+    ("git", "branch", "merge", "rebase", "commit", "pr", "pullrequest", "github", "gitlab", "worktree", "worktrees"): _icon_branch,
+    ("monitor", "dashboard", "metric", "metrics", "grafana", "log", "logs", "trace", "alert", "analytics"): _icon_monitor,
+    ("write", "blog", "docs", "documentation", "readme", "article", "draft", "notes", "wiki", "paper"): _icon_document,
+    ("meeting", "call", "zoom", "standup", "retro", "sync", "interview", "demo", "presentation"): _icon_phone,
+    ("research", "search", "explore", "investigate", "analyze", "audit", "review", "discovery"): _icon_search,
+    ("money", "finance", "invoice", "billing", "payment", "pricing", "budget", "revenue", "stripe"): _icon_money,
+    ("network", "dns", "proxy", "nginx", "cdn", "tunnel", "vpn", "firewall", "routing"): _icon_network,
+    ("backup", "protect", "guard", "waf"): _icon_shield,
+    ("schedule", "timer", "cron", "reminder", "deadline", "calendar"): _icon_clock,
+    ("download", "install", "update", "upgrade", "import", "fetch"): _icon_download,
+    ("fast", "perf", "performance", "speed", "optimize", "cache", "benchmark"): _icon_lightning,
+    ("url", "link", "redirect", "route", "sitemap"): _icon_link,
+    ("server", "host", "rack", "vm", "instance", "compute"): _icon_server,
 }
 
-# Build fast lookup: word → draw function
 _KW_LOOKUP = {}
 for _kws, _fn in _KEYWORD_ICONS.items():
     for _kw in _kws:
         _KW_LOOKUP[_kw] = _fn
 
+_MIN_FUZZY = 4   # keywords shorter than this match whole words or a word's tail only
 
-def _match_icon(task_name):
-    """Find semantic icon for task name. 3-pass: exact word → substring → joined."""
-    clean = task_name.lower().replace("-", " ").replace("_", " ")
-    words = clean.split()
-    # Pass 1: exact word
+
+def _words(name):
+    clean = "".join(ch if ch.isalnum() else " " for ch in name.lower())
+    return clean.split()
+
+
+def match_icon(task_name):
+    """Semantic icon for a task name, or None.
+
+    1. a whole word is a keyword            fix-login  → bug
+    2. a word starts with a keyword (≥4)    deploying  → rocket
+    3. the joined name ends with a keyword  mydb       → database
+    Short keywords never match inside words: "mothership" is not "ship",
+    "guide" is not "ui", "project" is not "pr".
+    """
+    words = _words(task_name)
     for w in words:
         if w in _KW_LOOKUP:
             return _KW_LOOKUP[w]
-    # Pass 2: substring match (e.g. "deploying" contains "deploy")
     for w in words:
         for kw, fn in _KW_LOOKUP.items():
-            if kw in w or w in kw:
+            if len(kw) >= _MIN_FUZZY and w.startswith(kw):
                 return fn
-    # Pass 3: joined string (e.g. "mydb" contains "db")
-    joined = clean.replace(" ", "")
+    joined = "".join(words)
     for kw, fn in _KW_LOOKUP.items():
-        if kw in joined:
+        if joined.endswith(kw) and joined != kw and len(joined) - len(kw) <= 4:
             return fn
     return None
 
@@ -508,59 +537,153 @@ def _shape_layers(d, cx, cy, c, _):
 _SHAPES = [_shape_rings, _shape_hexagon, _shape_diamonds, _shape_crosshair, _shape_brackets, _shape_pulse, _shape_layers]
 
 
-# ─── Custom icon generator ──────────────────────────────────────
 
-def gen_custom(task_name):
-    """Semantic match first → hash-based geometric fallback."""
-    img = _img()
-    d = ImageDraw.Draw(img)
-    r, g, b = _hash_color(task_name)
-    c = _rgba(r, g, b)
-    cx, cy = W // 2, H // 2 - 40
-
-    icon_fn = _match_icon(task_name)
-    if icon_fn:
-        icon_fn(d, cx, cy, c, None)
-    else:
-        seed = int(hashlib.sha256(task_name.encode()).hexdigest()[:8], 16)
-        _SHAPES[seed % len(_SHAPES)](d, cx, cy, c, None)
-
-    display = task_name.upper().replace("-", " ").replace("_", " ")
-    size = min(56, max(32, 700 // max(len(display), 1)))
-    _center_text(d, display, cy + 180, c, size)
-    return img
-
-
-# ─── Registry + entry points ────────────────────────────────────
+# ─── Composition ─────────────────────────────────────────────────
 
 PREBUILT = {
-    "deploy": gen_deploy, "api": gen_api, "web": gen_web, "infra": gen_infra,
-    "security": gen_security, "data": gen_data, "docs": gen_docs,
+    "deploy": (gen_deploy, (220, 60, 60), "Deploy"),
+    "api": (gen_api, (30, 100, 220), "API"),
+    "web": (gen_web, (40, 180, 70), "Frontend"),
+    "infra": (gen_infra, (220, 170, 30), "Infrastructure"),
+    "security": (gen_security, (200, 40, 70), "Security"),
+    "data": (gen_data, (240, 130, 20), "Data"),
+    "docs": (gen_docs, (140, 60, 200), "Docs"),
 }
+
+
+def _shape_mask(task):
+    """The drawing for a task as an L-mode mask, strokes thickened for distance reading."""
+    if task in PREBUILT:
+        mask = PREBUILT[task][0]().getchannel("A").point(lambda v: 255 if v else 0)
+    else:
+        mask = Image.new("L", (W, H), 0)
+        d = ImageDraw.Draw(mask)
+        fn = match_icon(task)
+        if fn is None:
+            seed = int(hashlib.sha256(task.encode()).hexdigest()[:8], 16)
+            fn = _SHAPES[seed % len(_SHAPES)]
+        fn(d, W // 2, H // 2, 255, None)
+    box = mask.getbbox()
+    return mask.crop(box) if box else mask
+
+
+def _fit(mask, max_w, max_h):
+    s = min(max_w / mask.width, max_h / mask.height)
+    size = (max(1, round(mask.width * s)), max(1, round(mask.height * s)))
+    return mask.resize(size, Image.LANCZOS)
+
+
+def _label_lines(text, max_w):
+    """Largest size (≤ 104 px) at which the name fits; long names break at separators."""
+    words = text.split()
+    candidates = [[text]]
+    if len(words) > 1:
+        best = min(range(1, len(words)),
+                   key=lambda i: abs(len(" ".join(words[:i])) - len(" ".join(words[i:]))))
+        candidates.append([" ".join(words[:best]), " ".join(words[best:])])
+    for size in range(104, 39, -4):
+        f = _label_font(size)
+        for lines in candidates:
+            if all(f.getbbox(ln)[2] - f.getbbox(ln)[0] <= max_w for ln in lines):
+                return f, lines
+    return _label_font(40), candidates[-1]
+
+
+def _label_mask(text, max_w):
+    f, lines = _label_lines(text, max_w)
+    boxes = [f.getbbox(ln) for ln in lines]
+    asc, desc = f.getmetrics()
+    line_h = asc + desc
+    w = max(b[2] - b[0] for b in boxes)
+    mask = Image.new("L", (w + 8, line_h * len(lines) + 8), 0)
+    d = ImageDraw.Draw(mask)
+    for i, (ln, b) in enumerate(zip(lines, boxes)):
+        d.text(((w - (b[2] - b[0])) // 2 - b[0] + 4, i * line_h + 4), ln, fill=255, font=f)
+    box = mask.getbbox()
+    return mask.crop(box) if box else mask
+
+
+def compose(task, label=None, rgb=None):
+    """Watermark: drawing above the task name, both in the task colour, right of centre."""
+    if task in PREBUILT:
+        rgb = rgb or PREBUILT[task][1]
+        label = label or PREBUILT[task][2]
+    rgb = rgb or hash_rgb(task)
+    label = (label or task).replace("-", " ").replace("_", " ").upper()
+
+    # Thicken after scaling so every drawing ends up with the same stroke weight.
+    shape = _fit(_shape_mask(task), 290, 250).filter(ImageFilter.MaxFilter(5))
+    text = _label_mask(label, 500)
+    gap = 44
+    total_h = shape.height + gap + text.height
+    cx, cy = int(W * ANCHOR_X), int(H * ANCHOR_Y)
+    top = cy - total_h // 2
+
+    alpha = Image.new("L", (W, H), 0)
+    alpha.paste(shape.point(lambda v: v * SHAPE_ALPHA // 255), (cx - shape.width // 2, top))
+    alpha.paste(text.point(lambda v: v * LABEL_ALPHA // 255),
+                (cx - text.width // 2, top + shape.height + gap))
+    img = Image.new("RGBA", (W, H), rgb + (0,))
+    img.putalpha(alpha)
+    return img
 
 
 def generate(task, out_path):
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    fn = PREBUILT.get(task)
-    img = fn() if fn else gen_custom(task)
-    img.save(out_path)
+    meta = PngImagePlugin.PngInfo()
+    meta.add_text("ct-icon", ICON_VERSION)
+    tmp = out_path + ".tmp"
+    compose(task).save(tmp, "PNG", pnginfo=meta)
+    os.replace(tmp, out_path)
+
+
+def refresh(directory):
+    """Re-render icons an older ct made. Pictures you put there yourself are left alone:
+    only files with an older ct-icon stamp, or unstamped faint 1000×800 v1 icons, change."""
+    done = []
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith(".png"):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            with Image.open(path) as im:
+                stamp = im.info.get("ct-icon")
+                # v1 icons: no stamp, 1000×800, and faint (alpha never above 80).
+                legacy = (stamp is None and im.size == (W, H) and im.mode == "RGBA"
+                          and im.getchannel("A").getextrema()[1] <= 80)
+        except Exception:
+            continue
+        if stamp == ICON_VERSION or not (legacy or stamp):
+            continue
+        generate(name[:-4], path)
+        done.append(name[:-4])
+    return done
 
 
 def main():
     ap = argparse.ArgumentParser(description="ct icon generator")
-    ap.add_argument("--all", action="store_true", help="Generate all pre-built icons")
-    ap.add_argument("--task", help="Task name")
-    ap.add_argument("--out", help="Output path")
-    ap.add_argument("--dir", help="Output directory (with --all)")
+    ap.add_argument("--all", action="store_true", help="generate all pre-built icons")
+    ap.add_argument("--task", help="task name")
+    ap.add_argument("--out", help="output path")
+    ap.add_argument("--dir", help="output directory (with --all)")
+    ap.add_argument("--refresh", metavar="DIR", help="re-render icons made by an older ct")
+    ap.add_argument("--rgb", metavar="NAME", help='print the colour for NAME as "r;g;b"')
     args = ap.parse_args()
 
-    if args.all:
+    if args.rgb is not None:
+        print("%d;%d;%d" % (PREBUILT[args.rgb][1] if args.rgb in PREBUILT else hash_rgb(args.rgb)))
+        return
+    if Image is None:
+        print("error: Pillow required — python3 -m pip install --user Pillow", file=sys.stderr)
+        sys.exit(1)
+    if args.refresh:
+        for name in refresh(args.refresh):
+            print("  " + name)
+    elif args.all:
         d = args.dir or os.path.expanduser("~/.ct/icons")
-        os.makedirs(d, exist_ok=True)
-        for name, fn in PREBUILT.items():
-            fn().save(os.path.join(d, f"{name}.png"))
-            print(f"  {name}.png")
-        print(f"\n  Icons → {d}")
+        for name in PREBUILT:
+            generate(name, os.path.join(d, name + ".png"))
+            print("  " + name)
     elif args.task and args.out:
         generate(args.task, args.out)
     else:

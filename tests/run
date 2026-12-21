@@ -1,0 +1,8 @@
+#!/bin/sh
+# Run every test: ./tests/run
+set -e
+cd "$(dirname "$0")/.."
+zsh -n ct.zsh
+bash -n install.sh
+zsh -f tests/test_ct.zsh
+python3 -m unittest discover -s tests -p 'test_*.py' -q
