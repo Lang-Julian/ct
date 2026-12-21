@@ -3,6 +3,7 @@
 # custom CT_DIR and uninstall. Everything happens in a throw-away HOME.
 #   bash tests/test_install.sh
 set -uo pipefail
+# shellcheck disable=SC2034  # $code is read inside the check strings (eval)
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/ct-install-test.XXXXXX")"
@@ -13,8 +14,8 @@ ok()  { PASS=$((PASS + 1)); }
 bad() { FAIL=$((FAIL + 1)); printf '  ✗ %s\n' "$1"; [[ -n "${2:-}" ]] && printf '      %s\n' "$2"; }
 check() { if eval "$2"; then ok; else bad "$1" "$2"; fi; }
 
-fresh() { rm -rf "$TMP/home"; mkdir -p "$TMP/home"; printf 'echo mine\n' > "$TMP/home/.zshrc"; }
-run()   { HOME="$TMP/home" ZDOTDIR= TERM_PROGRAM= "$@" </dev/null >"$TMP/out" 2>&1; }
+fresh() { rm -rf "${TMP:?}/home"; mkdir -p "$TMP/home"; printf 'echo mine\n' > "$TMP/home/.zshrc"; }
+run()   { HOME="$TMP/home" ZDOTDIR='' TERM_PROGRAM='' "$@" </dev/null >"$TMP/out" 2>&1; }
 
 # A release archive built from the working tree, laid out like GitHub's (ct-<ref>/...).
 mkdir -p "$TMP/pkg/ct-test"
@@ -40,13 +41,13 @@ check "upgrade: says from → to" 'grep -q "Upgraded 0.9.0 →" "$TMP/out"'
 
 # ── through a pipe, as curl | bash ────────────────────────────────
 fresh
-HOME="$TMP/home" CT_TARBALL="$TMP/ct.tar.gz" TERM_PROGRAM= bash -s -- --no-images \
+HOME="$TMP/home" CT_TARBALL="$TMP/ct.tar.gz" TERM_PROGRAM='' bash -s -- --no-images \
     < "$ROOT/install.sh" >"$TMP/out" 2>&1; code=$?
 check "pipe: exit 0" '[[ $code == 0 ]]'
 check "pipe: files" '[[ -f $TMP/home/.ct/ct.zsh && -f $TMP/home/.ct/gen-icons.py ]]'
 check "pipe: no temp left in output dir" '[[ ! -e $TMP/home/.ct/ct-test ]]'
 
-HOME="$TMP/home" CT_TARBALL="$TMP/ct.tar.gz" TERM_PROGRAM= bash -s -- --update \
+HOME="$TMP/home" CT_TARBALL="$TMP/ct.tar.gz" TERM_PROGRAM='' bash -s -- --update \
     < "$ROOT/install.sh" >"$TMP/out" 2>&1; code=$?
 check "update: exit 0" '[[ $code == 0 ]]'
 check "update: quiet" '[[ $(wc -l < "$TMP/out") -le 2 ]]'
@@ -56,7 +57,7 @@ check "pipe: never waits for input" '! grep -q "\[Y/n\]" "$TMP/out"'
 
 # ── custom CT_DIR ─────────────────────────────────────────────────
 fresh
-HOME="$TMP/home" CT_DIR="$TMP/home/tools/ct" TERM_PROGRAM= bash "$ROOT/install.sh" --no-images >"$TMP/out" 2>&1
+HOME="$TMP/home" CT_DIR="$TMP/home/tools/ct" TERM_PROGRAM='' bash "$ROOT/install.sh" --no-images >"$TMP/out" 2>&1
 check "CT_DIR: files there" '[[ -f $TMP/home/tools/ct/ct.zsh ]]'
 check "CT_DIR: zshrc exports it" 'grep -q "export CT_DIR=\"$TMP/home/tools/ct\"" "$TMP/home/.zshrc"'
 check "CT_DIR: shell uses it" '[[ "$(HOME=$TMP/home zsh -ic "print -r -- \$_CT_DIR" 2>/dev/null | tail -1)" == "$TMP/home/tools/ct" ]]'
@@ -76,7 +77,7 @@ check "uninstall: rest of zshrc kept" 'grep -q "^echo mine" "$TMP/home/.zshrc"'
 # ── Pillow in a private venv (downloads Pillow: only with CT_TEST_NETWORK=1) ──
 if [[ "${CT_TEST_NETWORK:-}" == 1 ]]; then
     fresh
-    HOME="$TMP/home" PYTHONUSERBASE="$TMP/nouser" PYTHONNOUSERSITE=1 TERM_PROGRAM= \
+    HOME="$TMP/home" PYTHONUSERBASE="$TMP/nouser" PYTHONNOUSERSITE=1 TERM_PROGRAM='' \
         bash "$ROOT/install.sh" --yes --no-iterm </dev/null >"$TMP/out" 2>&1; code=$?
     if python3 -s -c 'import PIL' 2>/dev/null; then
         check "venv: not needed when python3 has Pillow" '[[ ! -d $TMP/home/.ct/venv ]]'
