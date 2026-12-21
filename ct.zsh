@@ -514,11 +514,18 @@ _ct_list() {
         [[ -n "${seen[$_p_icon]}" ]] && { seen[$_p_icon]+=", $key"; continue }
         seen[$_p_icon]="$key"
     done
-    local icon
-    for icon in ${(ko)seen}; do
-        key="${seen[$icon]%%,*}"; _ct_parse "$key"
+    # One row per drawing, named by its main key (the one equal to the icon), aliases after.
+    local icon row
+    local -a rows keys
+    for icon in ${(k)seen}; do
+        keys=("${(@s:, :)seen[$icon]}")
+        key="$icon"; (( ${keys[(Ie)$icon]} )) || key="$keys[1]"
+        rows+=("$key|${(j:, :)${(@)keys:#$key}}")
+    done
+    for row in ${(o)rows}; do
+        key="${row%%|*}"; _ct_parse "$key"
         printf "    \e[38;2;%d;%d;%dm██\e[0m  %-12s %-16s \e[2m%s\e[0m\n" \
-            "$_p_r" "$_p_g" "$_p_b" "$key" "$_p_label" "${${seen[$icon]#$key}#, }"
+            "$_p_r" "$_p_g" "$_p_b" "$key" "$_p_label" "${row#*|}"
     done
     local -a custom
     local f
@@ -538,20 +545,20 @@ _ct_log_show() {
     fi
     [[ -s "$_CT_LOG_FILE" ]] || { _ct_say "%F{8}No history yet.%f"; return }
     local n="${1:-20}"
-    [[ "$n" == <-> ]] || { print "  usage: ct log [N] | ct log clear"; return 1 }
+    [[ "$n" == <-> ]] || { _ct_say "usage: ct log [N] | ct log clear"; return 1 }
     print ""; print -rP -- "  %BHistory%b"; print ""
     local line
     for line in "${(@f)$(tail -n "$n" "$_CT_LOG_FILE")}"; do
         local -a f=("${(@s:|:)line}")
         case "$f[2]" in
-            start) printf "  \e[32m▶\e[0m %s  \e[1m%s\e[0m  \e[2m%s\e[0m\n" "$f[1]" "$f[3]" "${f[6]/#$HOME/~}" ;;
+            start) printf "  \e[32m▶\e[0m %s  \e[1m%-20s\e[0m  \e[2m%s\e[0m\n" "$f[1]" "${f[3][1,20]}" "${f[6]/#$HOME/~}" ;;
             end)   _ct_secs_of "$f[4]"; _ct_dur $REPLY
-                   printf "  \e[2m■ %s  %s  %s\e[0m\n" "$f[1]" "$f[3]" "$REPLY" ;;
+                   printf "  \e[2m■ %s  %-20s  %s\e[0m\n" "$f[1]" "${f[3][1,20]}" "$REPLY" ;;
         esac
     done
     if [[ -n "$_CT_KEY" ]]; then
         _ct_tick; _ct_dur $_CT_ACTIVE
-        printf "\n  \e[33m●\e[0m now               \e[1m%s\e[0m  %s active\n" "$_CT_CURRENT" "$REPLY"
+        printf "\n  \e[33m●\e[0m %-16s  \e[1m%-20s\e[0m  %s active\n" "now" "${_CT_CURRENT[1,20]}" "$REPLY"
     fi
     print ""
 }
@@ -632,7 +639,7 @@ _ct_report() {
         month)     days=30 ;;
         all)       days=0 ;;
         <->)       days=$range ;;
-        *) print "  usage: ct report [today|week|month|all|N]"; return 1 ;;
+        *) _ct_say "usage: ct report [today|week|month|all|N]"; return 1 ;;
     esac
     if (( days > 0 )); then
         _ct_now; strftime -s from '%Y-%m-%d' $(( REPLY - (days - 1) * 86400 ))
@@ -709,7 +716,7 @@ _ct_context() {
 }
 
 _ct_delete() {
-    [[ -z "$1" ]] && { print "  usage: ct delete <name>"; return 1 }
+    [[ -z "$1" ]] && { _ct_say "usage: ct delete <name>"; return 1 }
     _ct_slug "${1:l}"
     if [[ -f "${_CT_ICON_DIR}/${REPLY}.png" ]]; then
         rm -f "${_CT_ICON_DIR}/${REPLY}.png"; _ct_say "%F{8}Deleted icon: $REPLY%f"
@@ -719,8 +726,8 @@ _ct_delete() {
 }
 
 _ct_icons() {
-    [[ "$1" == refresh ]] || { print "  usage: ct icons refresh"; return 1 }
-    _ct_py && [[ -f "${_CT_DIR}/gen-icons.py" && -d "$_CT_ICON_DIR" ]] || { print "  nothing to refresh"; return 0 }
+    [[ "$1" == refresh ]] || { _ct_say "usage: ct icons refresh"; return 1 }
+    _ct_py && [[ -f "${_CT_DIR}/gen-icons.py" && -d "$_CT_ICON_DIR" ]] || { _ct_say "%F{8}No icons to refresh.%f"; return 0 }
     local out; out="$(python3 "${_CT_DIR}/gen-icons.py" --refresh "$_CT_ICON_DIR")" || return 1
     if [[ -n "$out" ]]; then print "\n  Re-rendered:\n$out\n"; else _ct_say "%F{8}All icons are current.%f"; fi
     [[ -n "$_CT_KEY" ]] && _ct_apply quiet

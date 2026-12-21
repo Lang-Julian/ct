@@ -136,6 +136,11 @@ placed in `~/.ct/icons/` yourself are left alone.
 
 Other terminals show a one-time text banner instead of the watermark.
 
+**iTerm2 asks before showing a watermark.** Because a program is setting the
+background image, iTerm2 shows a bar: *Set background image to "…/deploy.png"?*
+Click **Yes**. The bar's **More Actions** menu has further choices. Until you answer,
+the badge, tab colour and title work, but the watermark does not appear.
+
 ## Configuration
 
 Settings go in the environment or in `~/.ct/config.zsh`:

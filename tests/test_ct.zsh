@@ -232,6 +232,11 @@ pid='\$\$ > '$CT_DIR'/sessions/\$\$
   rm -f '$CT_DIR'/sessions/\$\$" 2>/dev/null)"
 has "exec: tag restored" "$out" "survivor:42"
 
+# ── list: one row per drawing, main key first, aliases after ──────
+plain "$(ct list)"
+row=""; for l in "${(@f)REPLY}"; do [[ "$l" == *Frontend* ]] && row="${(j: :)${=l}}"; done
+eq "list: aliases grouped" "$row" "██ web Frontend frontend, site"
+
 # ── help and version ──────────────────────────────────────────────
 has "help" "$(ct help)" "ct go <name>"
 eq  "version" "$(ct version)" "ct $CT_VERSION"
