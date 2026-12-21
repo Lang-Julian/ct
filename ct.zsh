@@ -1,33 +1,39 @@
 #!/usr/bin/env zsh
-# ct — Terminal Task Tagger
+# ct — context tag. Tag terminals, not tabs.
 # https://github.com/Lang-Julian/ct
 #
-# Visual task identification for fast terminal switching.
-# iTerm2/WezTerm: background image + badge + tab color
-# Any terminal: title + ASCII art
+# iTerm2:           background watermark + badge + tab colour + title
+# Any terminal:     title + one-time ASCII banner
+# Everywhere:       active-time tracking, history, report, live session list
 #
-# Usage:  ct <name>     Tag terminal (icon auto-generated on first use)
-#         ct            Show current task + context
-#         ct help       Full help
-#         ct list       Show all tasks
-#         ct log        Show task history
-#         ct clear      Reset terminal
+#   ct <name>      tag this terminal (and remember this directory)
+#   ct             current task
+#   ct ps          every tagged terminal that is open right now
+#   ct report      active time per task
+#   ct help        everything else
 
-CT_VERSION="1.1.0"
-
-_CT_DIR="${CT_DIR:-$HOME/.ct}"
-_CT_ICON_DIR="${_CT_DIR}/icons"
-
-# State — preserved across re-source
-[[ -z "$_CT_CURRENT" ]]    && _CT_CURRENT=""
-[[ -z "$_CT_ACTIVE" ]]     && _CT_ACTIVE=0
-[[ -z "$_CT_LAST_PROMPT" ]]&& _CT_LAST_PROMPT=0
-_CT_IDLE=${CT_IDLE:-600}   # idle threshold in seconds (default: 10 min)
+CT_VERSION="2.0.0"
 
 zmodload zsh/datetime 2>/dev/null
 
+_CT_DIR="${CT_DIR:-$HOME/.ct}"
+_CT_ICON_DIR="${_CT_DIR}/icons"
+_CT_SESS_DIR="${_CT_DIR}/sessions"
+_CT_DIRS_FILE="${_CT_DIR}/dirs"
+_CT_LOG_FILE="${_CT_DIR}/log"
+_CT_IDLE=${CT_IDLE:-600}        # a prompt left alone longer than this is not counted
+
+# Per-shell state; kept when ct.zsh is sourced again in the same shell.
+: ${_CT_CURRENT:=}              # label shown to the user, e.g. "Frontend"
+: ${_CT_KEY:=}                  # stable key, e.g. "web" or "my-app"
+: ${_CT_ACTIVE:=0}              # active seconds since the tag
+: ${_CT_MARK:=0}                # epoch of the last accounting point
+: ${_CT_RUNNING:=0}             # 1 while a command runs (preexec → precmd)
+: ${_CT_SINCE:=0}               # epoch of the tag
+typeset -g _CT_DRAWN=""         # last badge sent, so unchanged prompts cost nothing
+
 # ─── Pre-built tasks ────────────────────────────────────────────
-# Format: key  "label;r;g;b;icon_file"
+# key  "Label;r;g;b;icon"     (icon = ~/.ct/icons/<icon>.png)
 
 typeset -gA _CT_TASKS
 _CT_TASKS=(
@@ -42,662 +48,790 @@ _CT_TASKS=(
     docs      "Docs;140;60;200;docs"
 )
 
-# ─── Load user config (optional) ────────────────────────────────
-
 [[ -f "${_CT_DIR}/config.zsh" ]] && source "${_CT_DIR}/config.zsh"
 
-# ─── Reserved subcommands (not valid task names) ────────────────
+_CT_RESERVED=(help -h --help version -v --version clear reset list ls log delete rm
+              context go ps report icons)
 
-_CT_RESERVED=(help -h --help version clear reset list ls log delete rm context)
+# ─── Small pure-zsh helpers (no forks: they run on every prompt) ─
 
-# ─── Parse task definition ──────────────────────────────────────
+_ct_now() { REPLY=${_CT_TEST_NOW:-${EPOCHSECONDS:-$(date +%s)}} }   # _CT_TEST_NOW: tests only
 
-_ct_parse() {
+_ct_dur() {                         # $1=seconds → REPLY="1h 05m" / "12m" / "40s"
+    local s=${1:-0}
+    if (( s >= 3600 )); then REPLY="$(( s / 3600 ))h ${(l:2::0:)$(( s % 3600 / 60 ))}m"
+    elif (( s >= 60 )); then REPLY="$(( s / 60 ))m"
+    else REPLY="${s}s"; fi
+}
+
+_ct_slug() {                        # any input → [a-z0-9_-]+ (safe as a file name)
+    setopt localoptions extendedglob
+    local s="${1//[^a-zA-Z0-9_-]/-}"
+    s="${(L)s}"
+    s="${s//--##/-}"
+    s="${s#-}"; s="${s%-}"
+    REPLY="${s:-unnamed}"
+}
+
+_ct_parse() {                       # $1=key → _p_label _p_r _p_g _p_b _p_icon
     local def="${_CT_TASKS[$1]}"
     [[ -z "$def" ]] && return 1
-    local rest
-    _p_label="${def%%;*}"; rest="${def#*;}"
-    _p_r="${rest%%;*}"; rest="${rest#*;}"
-    _p_g="${rest%%;*}"; rest="${rest#*;}"
-    _p_b="${rest%%;*}"; _p_icon="${rest#*;}"
-    return 0
+    local -a f=("${(@s:;:)def}")
+    _p_label="$f[1]" _p_r="$f[2]" _p_g="$f[3]" _p_b="$f[4]" _p_icon="${f[5]:-$1}"
 }
 
-# ─── Slug: safe filename from any input (pure zsh, no subshells) ─
+_ct_say() { print ""; print -rP -- "  $1"; print "" }     # prompt-escaped line, padded
 
-_ct_slug() {
-    local s="${1//[^a-zA-Z0-9_-]/-}"
-    s="${(L)s}"              # lowercase
-    s="${s//--##/-}"         # collapse multiple dashes
-    s="${s#-}"; s="${s%-}"   # strip leading/trailing dash
-    [[ -z "$s" ]] && s="unnamed"
-    echo "$s"
+_ct_esc() { REPLY="${1//\%/%%}" }    # make user text safe for print -P
+
+_ct_ago() {                         # $1=epoch → REPLY="just now" / "3m ago" / "2h ago" / "4d ago"
+    local now; _ct_now; now=$REPLY
+    local d=$(( now - $1 ))
+    if (( d < 60 )); then REPLY="just now"
+    elif (( d < 86400 )); then _ct_dur $d; REPLY="${REPLY%% *} ago"
+    else REPLY="$(( d / 86400 ))d ago"; fi
 }
 
-# ─── Hash-based color for custom tasks (injection-safe) ──────────
-
-_ct_hash_rgb() {
-    local result
-    result="$(python3 - "$1" <<'PYEOF'
-import sys, hashlib, colorsys
-h = int(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8], 16)
-r, g, b = colorsys.hls_to_rgb((h % 360) / 360, .5, .7)
-print(f'{int(r*255)};{int(g*255)};{int(b*255)}')
-PYEOF
-)" 2>/dev/null
-    echo "${result:-120;120;180}"
-}
-
-# ─── Timer (smart: only counts active time between prompts) ──────
-
-_ct_fmt_duration() {
-    local secs="${1:-0}" hrs mins
-    hrs=$(( secs / 3600 ))
-    mins=$(( (secs % 3600) / 60 ))
-    if (( hrs > 0 )); then echo "${hrs}h ${mins}m"
-    elif (( mins > 0 )); then echo "${mins}m"
-    elif (( secs > 0 )); then echo "${secs}s"
-    else echo "0s"; fi
-}
+# ─── Timer ───────────────────────────────────────────────────────
+# Active time = time a command was running + time at the prompt, but a
+# prompt left alone longer than CT_IDLE counts as away. So an hour inside
+# `claude`, `vim` or a test run counts; a terminal left open overnight does not.
 
 _ct_tick() {
-    [[ -z "$_CT_CURRENT" ]] && return
-    local now
-    if (( ${+EPOCHSECONDS} )); then
-        now=$EPOCHSECONDS
-    else
-        now=$(date +%s)
+    [[ -z "$_CT_KEY" ]] && return
+    _ct_now; local now=$REPLY
+    if (( _CT_MARK > 0 )); then
+        local gap=$(( now - _CT_MARK ))
+        if (( gap > 0 )) && (( _CT_RUNNING || gap < _CT_IDLE )); then
+            (( _CT_ACTIVE += gap ))
+        fi
     fi
-    if (( _CT_LAST_PROMPT > 0 )); then
-        local gap=$(( now - _CT_LAST_PROMPT ))
-        (( gap > 0 && gap < _CT_IDLE )) && (( _CT_ACTIVE += gap ))
-    fi
-    _CT_LAST_PROMPT=$now
+    _CT_MARK=$now
 }
 
-_ct_active_time() {
-    (( _CT_ACTIVE > 0 )) || { echo "0s"; return; }
-    _ct_fmt_duration "$_CT_ACTIVE"
+# ─── Files: log, sessions, saved dirs ────────────────────────────
+# log:      date|start|label|0|key|dir     date|end|label|seconds|key|dir
+#           (v1 lines "date|end|label|1h 2m" are still read)
+# sessions: one file per open tagged shell, named by its pid
+# dirs:     key|dir   (what `ct go` / `cw` jump to)
+
+_ct_log() {                         # $1=start|end
+    [[ -d "$_CT_DIR" ]] || mkdir -p "$_CT_DIR"
+    local secs=0; [[ $1 == end ]] && secs=$_CT_ACTIVE
+    _ct_now; local when; strftime -s when '%Y-%m-%d %H:%M' $REPLY
+    print -r -- "$when|$1|$_CT_CURRENT|$secs|$_CT_KEY|$PWD" >> "$_CT_LOG_FILE"
 }
 
-# ─── Task log ────────────────────────────────────────────────────
-
-_ct_log_entry() {
-    mkdir -p "$_CT_DIR"
-    echo "$(date '+%Y-%m-%d %H:%M')|$1|$2|$3" >> "${_CT_DIR}/log"
+_ct_session_write() {
+    [[ -z "$_CT_KEY" ]] && return
+    [[ -d "$_CT_SESS_DIR" ]] || mkdir -p "$_CT_SESS_DIR"
+    print -r -- "task=$_CT_CURRENT
+key=$_CT_KEY
+dir=$PWD
+since=$_CT_SINCE
+active=$_CT_ACTIVE
+seen=$_CT_MARK
+running=$_CT_RUNNING
+tty=${TTY:-}
+pid=$$" > "${_CT_SESS_DIR}/$$"
 }
 
-_ct_log_end_current() {
-    [[ -z "$_CT_CURRENT" ]] && return
-    _ct_tick
-    _ct_log_entry "end" "$_CT_CURRENT" "$(_ct_active_time)"
+_ct_session_drop() { rm -f "${_CT_SESS_DIR}/$$" 2>/dev/null }
+
+_ct_export() {                      # env + ~/.ct/context (the last-tagged terminal)
+    export CT_TASK="$_CT_CURRENT" CT_TASK_KEY="$_CT_KEY"
+    [[ -d "$_CT_DIR" ]] || mkdir -p "$_CT_DIR"
+    print -r -- "task=$_CT_CURRENT
+key=$_CT_KEY
+dir=$PWD
+pid=$$" > "${_CT_DIR}/context"
 }
 
-# ─── Context export (for AI tools, scripts, integrations) ──────
-
-_ct_export_context() {
-    export CT_TASK="$1"
-    export CT_TASK_KEY="$2"
-    mkdir -p "$_CT_DIR"
-    printf '%s\n' "task=$1" "key=$2" "dir=$PWD" "pid=$$" > "${_CT_DIR}/context"
-}
-
-_ct_clear_context() {
+_ct_unexport() {
     unset CT_TASK CT_TASK_KEY 2>/dev/null
-    rm -f "${_CT_DIR}/context"
+    # Only remove the shared context file if it still describes this shell.
+    [[ -f "${_CT_DIR}/context" ]] && [[ "$(<"${_CT_DIR}/context")" == *$'\n'"pid=$$"* ]] &&
+        rm -f "${_CT_DIR}/context"
 }
 
-# ─── Directory bookmarks (for `cw <name>` jumping) ──────────────
-# `ct <name>` records slug→dir here; `cw <name>` reads it back.
-# Touched only on explicit tag — never in the precmd hot path.
-
-_CT_DIRS_FILE="${_CT_DIR}/dirs"
-
-_ct_dir_save() {                    # $1=slug  $2=dir
+_ct_dir_save() {                    # $1=key $2=dir
     [[ -z "$1" || -z "$2" ]] && return
-    mkdir -p "$_CT_DIR"
-    local tmp="${_CT_DIRS_FILE}.$$"
-    [[ -f "$_CT_DIRS_FILE" ]] && grep -v "^$1|" "$_CT_DIRS_FILE" > "$tmp" 2>/dev/null
-    echo "$1|$2" >> "$tmp"
-    mv -f "$tmp" "$_CT_DIRS_FILE" 2>/dev/null
+    [[ -d "$_CT_DIR" ]] || mkdir -p "$_CT_DIR"
+    local -a keep
+    [[ -f "$_CT_DIRS_FILE" ]] && keep=("${(@f)$(<"$_CT_DIRS_FILE")}")
+    keep=("${(@)keep:#${1}|*}")
+    keep+=("$1|$2")
+    print -rl -- "${(@)keep:#}" > "${_CT_DIRS_FILE}.$$" && mv -f "${_CT_DIRS_FILE}.$$" "$_CT_DIRS_FILE"
 }
 
-_ct_dir_lookup() {                  # $1=slug -> echoes dir, or returns 1
+_ct_dir_lookup() {                  # $1=key → REPLY=dir
+    REPLY=""
     [[ -f "$_CT_DIRS_FILE" ]] || return 1
     local line
-    line="$(grep "^$1|" "$_CT_DIRS_FILE" 2>/dev/null | tail -1)"
-    [[ -z "$line" ]] && return 1
-    echo "${line#*|}"
+    for line in "${(@f)$(<"$_CT_DIRS_FILE")}"; do
+        [[ "$line" == "$1|"* ]] && REPLY="${line#*|}"
+    done
+    [[ -n "$REPLY" ]]
 }
 
 _ct_dir_list() {
     if [[ ! -s "$_CT_DIRS_FILE" ]]; then
-        echo -e "    \033[2m(none yet — tag a dir with 'ct <name>')\033[0m"
+        print -rP -- "    %F{8}(none yet: run 'ct <name>' in a directory)%f"
         return
     fi
-    local slug dir
-    while IFS='|' read -r slug dir; do
-        [[ -z "$slug" ]] && continue
-        printf "    \033[1m%-14s\033[0m \033[2m%s\033[0m\n" "$slug" "${dir/#$HOME/~}"
-    done < "$_CT_DIRS_FILE"
+    local line
+    for line in "${(@of)$(<"$_CT_DIRS_FILE")}"; do
+        [[ -z "$line" ]] && continue
+        printf "    \e[1m%-22s\e[0m \e[2m%s\e[0m\n" "${line%%|*}" "${${line#*|}/#$HOME/~}"
+    done
 }
 
-# ─── iTerm2 / WezTerm escape sequences ──────────────────────────
+# ─── Escape sequences ────────────────────────────────────────────
 
-_ct_has_iterm_proto() {
-    [[ "$TERM_PROGRAM" == "iTerm.app" || "$TERM_PROGRAM" == "WezTerm" ]]
+_ct_rich() { [[ "$TERM_PROGRAM" == (iTerm.app|WezTerm) || "$LC_TERMINAL" == iTerm2 || -n "$CT_FORCE_RICH" ]] }
+
+_ct_osc() {                         # wrap for tmux pass-through when needed
+    if [[ -n "$TMUX" ]]; then printf '\ePtmux;\e%s\e\\' "${1//$'\e'/$'\e\e'}"
+    else printf '%s' "$1"; fi
 }
+
+_ct_b64() { REPLY="$(print -rn -- "$1" | base64)"; REPLY="${REPLY//[$'\n\r']/}" }
 
 _ct_badge() {
-    _ct_has_iterm_proto || return
-    printf "\e]1337;SetBadgeFormat=%s\a" "$(echo -n "$1" | base64 | tr -d '\n')"
+    _ct_rich || return
+    _ct_b64 "$1"; _ct_osc $'\e]1337;SetBadgeFormat='"$REPLY"$'\a'
 }
 
 _ct_tab_color() {
-    _ct_has_iterm_proto || return
-    printf "\e]6;1;bg;red;brightness;%s\a" "$1"
-    printf "\e]6;1;bg;green;brightness;%s\a" "$2"
-    printf "\e]6;1;bg;blue;brightness;%s\a" "$3"
+    _ct_rich || return
+    _ct_osc $'\e]6;1;bg;red;brightness;'"$1"$'\a'
+    _ct_osc $'\e]6;1;bg;green;brightness;'"$2"$'\a'
+    _ct_osc $'\e]6;1;bg;blue;brightness;'"$3"$'\a'
 }
 
-_ct_tab_color_reset() {
-    _ct_has_iterm_proto || return
-    printf "\e]6;1;bg;*;default\a"
-}
+_ct_tab_color_reset() { _ct_rich && _ct_osc $'\e]6;1;bg;*;default\a' }
 
 _ct_bg_image() {
-    _ct_has_iterm_proto || return
+    _ct_rich || return
     if [[ -n "$1" && -f "$1" ]]; then
-        printf "\e]1337;SetBackgroundImageFile=%s\a" "$(echo -n "$1" | base64 | tr -d '\n')"
+        _ct_b64 "$1"; _ct_osc $'\e]1337;SetBackgroundImageFile='"$REPLY"$'\a'
     else
-        printf "\e]1337;SetBackgroundImageFile=\a"
+        _ct_osc $'\e]1337;SetBackgroundImageFile=\a'
     fi
 }
 
-_ct_title() {
-    printf "\033]0;%s\007" "$1"
-}
+_ct_title() { printf '\e]0;%s\a' "$1" }
 
-# ─── Dynamic badge (updated every prompt) ───────────────────────
+# ─── Hooks ───────────────────────────────────────────────────────
+
+_ct_preexec() {
+    [[ -z "$_CT_KEY" ]] && return
+    _ct_tick
+    _CT_RUNNING=1
+    _ct_session_write
+}
 
 _ct_precmd() {
-    [[ -z "$_CT_CURRENT" ]] && return
+    [[ -z "$_CT_KEY" ]] && return
     _ct_tick
+    _CT_RUNNING=0
 
-    local badge="${(U)_CT_CURRENT}"
-    badge+=$'\n'
+    local where="${PWD/#$HOME/~}"
+    [[ "$where" == */*/* ]] && where="…/${PWD:h:t}/${PWD:t}"
+    _ct_dur $_CT_ACTIVE
+    local badge="${(U)_CT_CURRENT}"$'\n\n'"$where"$'\n'"$REPLY"
 
-    local short_path="${PWD/#$HOME/~}"
-    if [[ "$short_path" == */*/* ]]; then
-        short_path="…/${PWD:h:t}/${PWD:t}"
-    fi
-    badge+=$'\n'"$short_path"
-    badge+=$'\n'"$(_ct_active_time)"
-
-    _ct_badge "$badge"
+    # Title every prompt (other programs, e.g. claude, rewrite it while they run).
     _ct_title "◈ $_CT_CURRENT"
+    _ct_session_write
+    [[ "$badge" == "$_CT_DRAWN" ]] && return
+    _CT_DRAWN="$badge"
+    _ct_badge "$badge"
 }
 
-# Register precmd hook (safe: no duplicates)
-autoload -Uz add-zsh-hook 2>/dev/null
-if (( $+functions[add-zsh-hook] )); then
-    add-zsh-hook precmd _ct_precmd
-elif [[ ! " ${precmd_functions[*]} " == *" _ct_precmd "* ]]; then
-    precmd_functions+=(_ct_precmd)
-fi
+_ct_chpwd() {
+    [[ -n "$CT_AUTO" ]] || return
+    _ct_auto_match || return
+    [[ "$REPLY" == "$_CT_KEY" ]] && return
+    _ct_tag "$REPLY" quiet
+}
 
-# ─── Icon generation ─────────────────────────────────────────────
+_ct_auto_match() {                  # REPLY = key of the longest saved dir containing $PWD
+    [[ -f "$_CT_DIRS_FILE" && "$PWD" != "$HOME" ]] || return 1
+    local line best="" bestkey="" d
+    for line in "${(@f)$(<"$_CT_DIRS_FILE")}"; do
+        d="${line#*|}"
+        [[ -z "$d" || "$d" == "$HOME" || "$d" == / ]] && continue
+        if [[ "$PWD" == "$d" || "$PWD" == "$d"/* ]] && (( ${#d} > ${#best} )); then
+            best="$d" bestkey="${line%%|*}"
+        fi
+    done
+    REPLY="$bestkey"
+    [[ -n "$REPLY" ]]
+}
 
-_ct_ensure_icon() {
-    local slug="$(_ct_slug "$1")"
-    local icon_path="${_CT_ICON_DIR}/${slug}.png"
+_ct_zshexit() {
+    [[ -z "$_CT_KEY" ]] && return
+    _ct_tick
+    _ct_log end
+    _ct_session_drop
+    _ct_unexport
+}
 
-    [[ -f "$icon_path" ]] && echo "$icon_path" && return 0
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd  _ct_precmd
+add-zsh-hook preexec _ct_preexec
+add-zsh-hook chpwd   _ct_chpwd
+add-zsh-hook zshexit _ct_zshexit
 
-    if ! command -v python3 &>/dev/null; then return 1; fi
-    if ! python3 -c "from PIL import Image" 2>/dev/null; then
+# ─── Icons ───────────────────────────────────────────────────────
+
+_ct_py() { command -v python3 >/dev/null 2>&1 }
+
+_ct_icon() {                        # $1=icon name → REPLY=path (generated once, then cached)
+    _ct_slug "$1"
+    local png="${_CT_ICON_DIR}/${REPLY}.png" name="$REPLY"
+    REPLY=""
+    if [[ -f "$png" ]]; then REPLY="$png"; return 0; fi
+    _ct_py && [[ -f "${_CT_DIR}/gen-icons.py" ]] || return 1
+    if ! python3 -c 'import PIL' 2>/dev/null; then
         if [[ ! -f "${_CT_DIR}/.pillow-warned" ]]; then
-            echo -e "\033[33m  pip install Pillow for background images\033[0m" >&2
-            touch "${_CT_DIR}/.pillow-warned" 2>/dev/null
+            print -rP -- "  %F{3}Background images need Pillow:%f python3 -m pip install --user Pillow" >&2
+            : >| "${_CT_DIR}/.pillow-warned"
         fi
         return 1
     fi
-
-    mkdir -p "$_CT_ICON_DIR"
-    local gen_script="${_CT_DIR}/gen-icons.py"
-    if [[ -f "$gen_script" ]]; then
-        python3 "$gen_script" --task "$1" --out "$icon_path" 2>/dev/null
-    else
-        python3 - "$1" "$icon_path" <<'PYEOF'
-import sys, hashlib, colorsys, os
-from PIL import Image, ImageDraw, ImageFont
-name, out = sys.argv[1], sys.argv[2]
-os.makedirs(os.path.dirname(out), exist_ok=True)
-W, H, A = 1000, 800, 65
-h = int(hashlib.sha256(name.encode()).hexdigest()[:8], 16)
-r, g, b = colorsys.hls_to_rgb((h % 360) / 360, 0.5, 0.7)
-c = (int(r*255), int(g*255), int(b*255), A)
-img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-d = ImageDraw.Draw(img)
-d.rounded_rectangle([W//2-250, H//2-150, W//2+250, H//2+100], radius=25, outline=c, width=5)
-txt = name.upper().replace("-", " ").replace("_", " ")
-for p in ["~/Library/Fonts/JetBrainsMonoNerdFontPropo-Bold.ttf", "/System/Library/Fonts/Menlo.ttc"]:
-    try:
-        f = ImageFont.truetype(os.path.expanduser(p), min(64, max(32, 700 // max(len(txt), 1))))
-        break
-    except: f = ImageFont.load_default()
-bb = d.textbbox((0, 0), txt, font=f)
-d.text(((W-(bb[2]-bb[0]))//2, H//2-50), txt, fill=c, font=f)
-img.save(out)
-PYEOF
-    fi
-    [[ -f "$icon_path" ]] && echo "$icon_path" || return 1
+    [[ -d "$_CT_ICON_DIR" ]] || mkdir -p "$_CT_ICON_DIR"
+    python3 "${_CT_DIR}/gen-icons.py" --task "$name" --out "$png" 2>/dev/null
+    [[ -f "$png" ]] && REPLY="$png"
 }
 
-# ─── ASCII art fallback ─────────────────────────────────────────
+typeset -gA _CT_RGB_CACHE
+_ct_rgb() {                         # $1=key → REPLY="r;g;b" (same hash as the icon)
+    REPLY="${_CT_RGB_CACHE[$1]}"
+    [[ -n "$REPLY" ]] && return
+    if _ct_py && [[ -f "${_CT_DIR}/gen-icons.py" ]]; then
+        REPLY="$(python3 "${_CT_DIR}/gen-icons.py" --rgb "$1" 2>/dev/null)"
+    fi
+    [[ "$REPLY" == <->\;<->\;<-> ]] || REPLY="120;120;180"
+    _CT_RGB_CACHE[$1]="$REPLY"
+}
+
+# ─── ASCII banner (terminals without images) ────────────────────
 
 _ct_ascii() {
-    local task="$1" label="$2" r="\033[0m"
-    case "$task" in
-        deploy) echo -e "\033[1;31m
+    local r=$'\e[0m'
+    case "$1" in
+        deploy) print -r -- $'\e[1;31m'"
            ╱╲
           ╱  ╲
          │ ◈◈ │
          │    │
         ╱└────┘╲
-       ╱   ▓▓   ╲
-     D E P L O Y${r}" ;;
-        api) echo -e "\033[1;34m
+       ╱   ▓▓   ╲$r" ;;
+        api) print -r -- $'\e[1;34m'"
           ●
          ╱│╲
         ╱ │ ╲
        ●──●──●
         ╲ │ ╱
          ╲│╱
-          ●${r}" ;;
-        web|site|frontend) echo -e "\033[1;32m
+          ●$r" ;;
+        web|site|frontend) print -r -- $'\e[1;32m'"
      ┌── ● ● ● ──────────┐
-     │  ┌──────────────┐  │
-     │  │   ╱──●──╲    │  │
-     │  │  ●───┼───●   │  │
-     │  │   ╲──●──╱    │  │
-     │  └──────────────┘  │
-     └────────────────────┘${r}" ;;
-        infra) echo -e "\033[1;33m
+     │  ╱──●──╲          │
+     │ ●───┼───●         │
+     │  ╲──●──╱          │
+     └───────────────────┘$r" ;;
+        infra) print -r -- $'\e[1;33m'"
      ┌───────────────────┐
-     │ ▪▪▪ ═══════  ◉ ◉ │
+     │ ▪▪▪ ═══════  ◉ ◉  │
      ├───────────────────┤
-     │ ▪▪▪ ═══════  ◉ ◉ │
-     ├───────────────────┤
-     │ ▪▪▪ ═══════  ◉ ◉ │
+     │ ▪▪▪ ═══════  ◉ ◉  │
      └────────┬──────────┘
-        ══════╧══════${r}" ;;
-        security) echo -e "\033[1;31m
+        ══════╧══════$r" ;;
+        security) print -r -- $'\e[1;31m'"
          ╱────╲
         ╱╱    ╲╲
-       ╱╱  ◈◈  ╲╲
        ║   ██   ║
-       ╲╲  ▼▼  ╱╱
         ╲╲    ╱╱
-         ╲────╱${r}" ;;
-        data) echo -e "\033[38;5;208m
+         ╲────╱$r" ;;
+        data) print -r -- $'\e[38;5;208m'"
               ┃
            ┃  ┃
         ┃  ┃  ┃  ┃
      ┃  ┃  ┃  ┃  ┃
-     ┻──┻──┻──┻──┻──
-       D A T A   ▲${r}" ;;
-        docs) echo -e "\033[1;35m
-     ┌──────────────────┐
+     ┻──┻──┻──┻──┻──$r" ;;
+        docs) print -r -- $'\e[1;35m'"
+     ┌────────────────┐
      │ ≡≡≡≡≡≡≡≡≡≡≡≡≡≡ │
      │ ≡≡≡≡≡≡≡≡≡≡     │
-     │ ≡≡≡≡≡≡≡≡≡≡≡≡≡  │
      │ ≡≡≡≡≡≡≡≡       │
-     └──────────────────┘✎${r}" ;;
-        *) echo -e "\033[1;37m
-     ╔══════════════════╗
-     ║  $(printf '%-16s' "${(U)label}")║
-     ╚══════════════════╝${r}" ;;
+     └────────────────┘$r" ;;
+        *) local box="${(l:${#2}+4::─:)}"
+           print -r -- $'\e[1;37m'"
+     ┌${box}┐
+     │  ${(U)2}  │
+     └${box}┘$r" ;;
     esac
 }
 
-# ─── Main ────────────────────────────────────────────────────────
+# ─── Tagging ─────────────────────────────────────────────────────
 
-ct() {
-    # No args — show current task or brief help
-    if [[ -z "$1" || "$1" =~ ^[[:space:]]+$ ]]; then
-        if [[ -n "$_CT_CURRENT" ]]; then
-            _ct_tick
-            local branch="$(git branch --show-current 2>/dev/null)"
-            echo ""
-            echo -e "  \033[1;37m◈ $_CT_CURRENT\033[0m"
-            echo ""
-            [[ -n "$branch" ]] && echo -e "  \033[34m  $branch\033[0m"
-            echo -e "  \033[2m  ${PWD/#$HOME/~}\033[0m"
-            echo -e "  \033[33m  $(_ct_active_time) active\033[0m"
-            echo ""
-        else
-            echo ""
-            echo "  ct <name>     Tag terminal"
-            echo "  ct help       Full help"
-            echo ""
-        fi
-        return 0
-    fi
-
-    local task="${1:l}"
-
-    # ── Help
-    if [[ "$task" == "help" || "$task" == "-h" || "$task" == "--help" ]]; then
-        cat <<HELPEOF
-
-  ct — context tag (v${CT_VERSION})
-  Tag terminals, not tabs.
-
-  USAGE
-    ct <name>           Tag this terminal + remember this directory
-    ct                  Show current task + branch + path + timer
-    cw <name>           Jump (cd) into the dir tagged <name>, then re-tag
-    cw                  List saved jump locations
-    ct clear            Reset (remove background, badge, tab color)
-    ct list             Show all tasks (pre-built + custom)
-    ct delete <name>    Delete a cached custom icon
-    ct log [N]          Task history (last N entries, default 20)
-    ct log clear        Clear history
-    ct context          Machine-readable task info (for scripts/AI tools)
-    ct help             This help
-    ct version          Version
-
-  HOW IT WORKS
-    Any name works. First use generates an icon automatically.
-    Custom tasks get semantic icons (deploy → rocket, debug → bug,
-    docker → whale, meeting → headset, etc.) or unique geometric shapes.
-    Icons are cached in ~/.ct/icons/ — instant after first use.
-
-  JUMP  (cw)
-    "ct <name>" remembers the directory you ran it in.
-    "cw <name>" cd's back into it from anywhere and re-tags.
-    Example:  cd ~/code/brane && ct brane   →   later:  cw brane
-    Saved locations live in ~/.ct/dirs ("cw" with no args lists them).
-
-  SMART TIMER
-    Only counts active focus time. Idle gaps are excluded.
-    Gap > 10 min between prompts = you were away (not counted).
-    Threshold: export CT_IDLE=300  (5 min, default: 600)
-
-  BADGE (iTerm2 / WezTerm)
-    Updates every prompt:  task · path · active time
-
-  INTEGRATIONS
-    Exports \$CT_TASK and \$CT_TASK_KEY environment variables.
-    Writes ~/.ct/context (key=value) for cross-process tools.
-    "ct context" outputs machine-readable task info.
-
-  CONFIG
-    ~/.ct/config.zsh — add custom tasks with fixed colors:
-      _CT_TASKS+=( myapp "My App;80;140;220;myapp" )
-
-  UNINSTALL
-    rm -rf ~/.ct
-    Remove the source line from ~/.zshrc
-
-HELPEOF
-        return 0
-    fi
-
-    # ── Version
-    if [[ "$task" == "version" || "$task" == "-v" || "$task" == "--version" ]]; then
-        echo "  ct $CT_VERSION"
-        return 0
-    fi
-
-    # ── List (dynamic from _CT_TASKS)
-    if [[ "$task" == "list" || "$task" == "ls" ]]; then
-        echo ""
-        echo -e "  \033[1mTasks:\033[0m"
-        # Collect unique tasks (prefer shortest key per icon)
-        local -A icon_to_key icon_to_def
-        local key def icon
-        for key in ${(k)_CT_TASKS}; do
-            def="${_CT_TASKS[$key]}"
-            icon="${def##*;}"
-            if [[ -z "${icon_to_key[$icon]}" ]] || (( ${#key} < ${#${icon_to_key[$icon]}} )); then
-                icon_to_key[$icon]="$key"
-                icon_to_def[$icon]="$def"
-            fi
-        done
-        for icon in ${(ko)icon_to_key}; do
-            key="${icon_to_key[$icon]}"
-            def="${icon_to_def[$icon]}"
-            local label="${def%%;*}"
-            local rest="${def#*;}"
-            local r="${rest%%;*}"; rest="${rest#*;}"
-            local g="${rest%%;*}"; rest="${rest#*;}"
-            local b="${rest%%;*}"
-            printf "    %-12s %-20s \033[38;2;%d;%d;%dm████\033[0m\n" "$key" "$label" "$r" "$g" "$b"
-        done
-        if [[ -d "$_CT_ICON_DIR" ]]; then
-            local -a customs
-            local f name
-            for f in "${_CT_ICON_DIR}"/*.png(N); do
-                name="${f:t:r}"
-                [[ -n "${icon_to_key[$name]}" ]] && continue
-                customs+=("$name")
-            done
-            if (( ${#customs} > 0 )); then
-                echo ""
-                echo -e "  \033[1mCustom (cached):\033[0m"
-                local c
-                for c in "${customs[@]}"; do
-                    echo "    $c"
-                done
-            fi
-        fi
-        echo ""
-        return 0
-    fi
-
-    # ── Log
-    if [[ "$task" == "log" ]]; then
-        # ct log clear
-        if [[ "$2" == "clear" ]]; then
-            rm -f "${_CT_DIR}/log"
-            echo -e "\n  \033[2mLog cleared.\033[0m\n"
-            return 0
-        fi
-        if [[ ! -f "${_CT_DIR}/log" ]]; then
-            echo -e "\n  \033[2mNo task history yet.\033[0m\n"
-            return 0
-        fi
-        local n="${2:-20}"
-        echo ""
-        echo -e "  \033[1mTask History:\033[0m"
-        echo ""
-        tail -"$n" "${_CT_DIR}/log" | while IFS='|' read -r ts action label duration; do
-            if [[ "$action" == "start" ]]; then
-                echo -e "  \033[32m▶\033[0m $ts  \033[1m$label\033[0m"
-            elif [[ "$action" == "end" ]]; then
-                echo -e "  \033[31m■\033[0m $ts  \033[2m$label\033[0m  ($duration)"
-            fi
-        done
-        if [[ -n "$_CT_CURRENT" ]]; then
-            _ct_tick
-            echo ""
-            echo -e "  \033[33m●\033[0m now       \033[1m$_CT_CURRENT\033[0m  ($(_ct_active_time) active)"
-        fi
-        echo ""
-        return 0
-    fi
-
-    # ── Delete cached icon
-    if [[ "$task" == "delete" || "$task" == "rm" ]]; then
-        if [[ -z "$2" ]]; then
-            echo -e "\n  Usage: ct delete <name>\n"
-            return 1
-        fi
-        local del_slug="$(_ct_slug "${2:l}")"
-        local del_path="${_CT_ICON_DIR}/${del_slug}.png"
-        if [[ -f "$del_path" ]]; then
-            rm -f "$del_path"
-            echo -e "\n  \033[2mDeleted: $del_slug\033[0m\n"
-        else
-            echo -e "\n  \033[2mNot found: $del_slug\033[0m\n"
-        fi
-        return 0
-    fi
-
-    # ── Context (machine-readable output for AI tools / scripts)
-    if [[ "$task" == "context" ]]; then
-        if [[ -n "$_CT_CURRENT" ]]; then
-            _ct_tick
-            printf '%s\n' "task=$_CT_CURRENT" "key=${CT_TASK_KEY:-}" "dir=$PWD" "active=$(_ct_active_time)" "pid=$$"
-        fi
-        return 0
-    fi
-
-    # ── Clear / Reset
-    if [[ "$task" == "clear" || "$task" == "reset" ]]; then
-        if [[ -n "$_CT_CURRENT" ]]; then
-            _ct_log_end_current
-        fi
-        _ct_badge ""
-        _ct_tab_color_reset
-        _ct_bg_image ""
-        _ct_title "Terminal"
-        _ct_clear_context
-        _CT_CURRENT=""
-        _CT_ACTIVE=0
-        _CT_LAST_PROMPT=0
-        echo -e "\n  \033[2mReset.\033[0m\n"
-        return 0
-    fi
-
-    # ── Validate task name
-    local slug="$(_ct_slug "$task")"
-
-    # ── Same task? Skip re-logging but reset timer
-    if [[ -n "$_CT_CURRENT" ]] && {
-       [[ "$_CT_CURRENT" == "${_CT_TASKS[$task]%%;*}" ]] ||
-       [[ "$_CT_CURRENT" == "$1" ]]
-    }; then
-        _CT_ACTIVE=0
-        if (( ${+EPOCHSECONDS} )); then _CT_LAST_PROMPT=$EPOCHSECONDS; else _CT_LAST_PROMPT=$(date +%s); fi
-        _ct_dir_save "$slug" "$PWD"
-        echo -e "\n  \033[1;37m◈ $_CT_CURRENT\033[0m  (timer reset)\n"
-        return 0
-    fi
-
-    # ── Log end of previous task
-    _ct_log_end_current
-
-    # ── Resolve task
-    local label rgb_r rgb_g rgb_b icon_file
-    if _ct_parse "$task"; then
-        label="$_p_label"
-        rgb_r="$_p_r"; rgb_g="$_p_g"; rgb_b="$_p_b"
-        icon_file="$_p_icon"
+_ct_apply() {                       # paint the current task (visuals only)
+    local r g b icon
+    if _ct_parse "$_CT_KEY"; then
+        r=$_p_r g=$_p_g b=$_p_b icon=$_p_icon
     else
-        label="$1"
-        local rgb="$(_ct_hash_rgb "$slug")"
-        local rest
-        rgb_r="${rgb%%;*}"; rest="${rgb#*;}"
-        rgb_g="${rest%%;*}"; rgb_b="${rest#*;}"
-        icon_file="$slug"
+        _ct_rgb "$_CT_KEY"; local -a c=("${(@s:;:)REPLY}")
+        r=$c[1] g=$c[2] b=$c[3] icon=$_CT_KEY
     fi
-
-    # ── Icon (auto-generate if needed)
-    local icon_path=""
-    icon_path="$(_ct_ensure_icon "$icon_file" 2>/dev/null)"
-
-    # ── Apply
-    if _ct_has_iterm_proto; then
-        [[ -n "$icon_path" && -f "$icon_path" ]] && _ct_bg_image "$icon_path"
-        _ct_badge "$label"
-        _ct_tab_color "$rgb_r" "$rgb_g" "$rgb_b"
-    else
-        _ct_ascii "$task" "$label"
+    if _ct_rich; then
+        _ct_icon "$icon" && _ct_bg_image "$REPLY"
+        _ct_tab_color "$r" "$g" "$b"
+    elif [[ "$1" != quiet ]]; then
+        _ct_ascii "$_CT_KEY" "$_CT_CURRENT"
     fi
-
-    _ct_title "◈ $label"
-    _CT_CURRENT="$label"
-    _CT_ACTIVE=0
-    if (( ${+EPOCHSECONDS} )); then _CT_LAST_PROMPT=$EPOCHSECONDS; else _CT_LAST_PROMPT=$(date +%s); fi
-    _ct_log_entry "start" "$label" ""
-    _ct_export_context "$label" "$task"
-    _ct_dir_save "$slug" "$PWD"
-
-    echo ""
-    echo -e "  \033[1;37m◈ $label\033[0m"
-    echo ""
+    _CT_DRAWN=""                    # force the badge on the next prompt
+    _ct_title "◈ $_CT_CURRENT"
 }
 
-# ─── Tab completion ──────────────────────────────────────────────
-
-_ct_complete() {
-    local -a tasks
-    # All keys from _CT_TASKS
-    tasks=(${(k)_CT_TASKS})
-    # Subcommands
-    tasks+=(clear reset list log help version delete context)
-    # Cached custom icons
-    if [[ -d "$_CT_ICON_DIR" ]]; then
-        local f name
-        for f in "${_CT_ICON_DIR}"/*.png(N); do
-            name="${f:t:r}"
-            [[ -z "${_CT_TASKS[$name]}" ]] && tasks+=("$name")
-        done
+_ct_tag() {                         # $1=name as typed  $2=quiet?
+    local key label
+    if [[ -n "${_CT_TASKS[${1:l}]}" ]]; then
+        key="${1:l}"; _ct_parse "$key"; label="$_p_label"
+    else
+        _ct_slug "$1"; key="$REPLY"; label="${1//[|$'\n\r\t']/ }"
     fi
-    _describe 'task' tasks
-}
-compdef _ct_complete ct 2>/dev/null
 
-# ─── cw — jump to a tagged task's directory ─────────────────────
-# `ct <name>` tags the current dir and remembers it.
-# `cw <name>` cd's into that remembered dir and re-tags it.
-# `cw` with no args lists saved locations; reserved subcommands
-# (help, list, log, clear, …) pass straight through to `ct`.
-
-cw() {
-    # No args — show saved jump locations
-    if [[ -z "$1" ]]; then
-        echo ""
-        echo -e "  \033[1mJump to a tagged dir:\033[0m  cw <name>"
-        echo ""
-        _ct_dir_list
-        echo ""
+    if [[ "$key" == "$_CT_KEY" ]]; then
+        # Same task again (e.g. jumping back with `ct go`): keep the clock running.
+        _ct_tick
+        _CT_CURRENT="$label"
+        _ct_apply quiet
+        _ct_dir_save "$key" "$PWD"
+        _ct_export
+        if [[ "$2" != quiet ]]; then
+            _ct_dur $_CT_ACTIVE; local act=$REPLY
+            _ct_esc "$label"; _ct_say "%B◈ $REPLY%b  %F{8}$act active%f"
+        fi
         return 0
     fi
 
-    local first="${1:l}"
+    if [[ -n "$_CT_KEY" ]]; then _ct_tick; _ct_log end; fi
 
-    # Reserved subcommand → delegate to ct (cw help, cw clear, cw log, …)
-    if (( ${_CT_RESERVED[(Ie)$first]} )); then
-        ct "$@"
+    _ct_now
+    _CT_KEY="$key" _CT_CURRENT="$label" _CT_ACTIVE=0 _CT_MARK=$REPLY _CT_SINCE=$REPLY _CT_RUNNING=0
+    _ct_apply "$2"
+    _ct_log start
+    _ct_export
+    _ct_dir_save "$key" "$PWD"
+    _ct_session_write
+    [[ "$2" == quiet ]] || { _ct_esc "$label"; _ct_say "%B◈ $REPLY%b" }
+}
+
+_ct_untag() {
+    if [[ -n "$_CT_KEY" ]]; then _ct_tick; _ct_log end; fi
+    _ct_badge ""
+    _ct_tab_color_reset
+    _ct_bg_image ""
+    _ct_title "${SHELL:t}"
+    _ct_session_drop
+    _ct_unexport
+    _CT_KEY="" _CT_CURRENT="" _CT_ACTIVE=0 _CT_MARK=0 _CT_SINCE=0 _CT_RUNNING=0 _CT_DRAWN=""
+}
+
+# ─── Subcommands ─────────────────────────────────────────────────
+
+_ct_status() {
+    if [[ -z "$_CT_KEY" ]]; then
+        _ct_say "Not tagged. %Bct <name>%b tags this terminal, %Bct help%b shows more."
         return
     fi
+    _ct_tick
+    local branch; branch="$(git branch --show-current 2>/dev/null)"
+    _ct_dur $_CT_ACTIVE; local active=$REPLY
+    _ct_ago $_CT_SINCE
+    local ago=$REPLY
+    print ""
+    _ct_esc "$_CT_CURRENT"; print -rP -- "  %B◈ $REPLY%b"
+    print ""
+    [[ -n "$branch" ]] && { _ct_esc "$branch"; print -rP -- "  %F{4}branch%f  $REPLY" }
+    _ct_esc "${PWD/#$HOME/~}"; print -rP -- "  %F{8}dir%f     $REPLY"
+    print -rP -- "  %F{3}active%f  $active  %F{8}(tagged $ago)%f"
+    print ""
+}
 
-    local slug="$(_ct_slug "$first")"
-    local dir="$(_ct_dir_lookup "$slug")"
+_ct_help() {
+    cat <<EOF
 
-    if [[ -n "$dir" ]]; then
-        if [[ -d "$dir" ]]; then
-            cd "$dir" && ct "$1"
-            return
+  ct ${CT_VERSION}: tag terminals, not tabs.
+
+  TAG
+    ct <name>          Tag this terminal and remember this directory
+    ct                 Current task: branch, directory, active time
+    ct clear           Remove the tag (background, badge, tab colour, title)
+
+  JUMP
+    ct go <name>       cd into the directory tagged <name> and tag again
+    cw <name>          Same as ct go (unless another cw is already defined)
+    ct go              List saved directories
+
+  SEE
+    ct ps              Every tagged terminal open right now
+    ct report [range]  Active time per task: today, week (default), month, all, or N days
+    ct log [N]         Last N starts and ends (default 20) · ct log clear
+    ct list            Pre-built tasks and generated icons
+    ct context         key=value for scripts and AI tools
+
+  ICONS
+    ct delete <name>   Delete a generated icon (made again on next use)
+    ct icons refresh   Re-render icons from an older ct
+
+  ACTIVE TIME
+    Time a command runs counts (claude, vim, a test run). Time sitting at
+    the prompt counts until the prompt is left alone longer than CT_IDLE
+    seconds (now ${_CT_IDLE}). Tagging the same task again keeps the clock.
+
+  SETTINGS  (env, or ~/.ct/config.zsh)
+    CT_IDLE=600        Idle threshold in seconds
+    CT_AUTO=1          Tag automatically when you cd into a saved directory
+    _CT_TASKS+=( myapp "My App;80;140;220;myapp" )    fixed label and colour
+
+  INTEGRATIONS
+    \$CT_TASK, \$CT_TASK_KEY in the shell · ~/.ct/context (last tagged)
+    ~/.ct/sessions/<pid> (one per open tagged shell)
+
+EOF
+}
+
+_ct_list() {
+    print ""; print -rP -- "  %BPre-built%b"
+    local -A seen
+    local key
+    for key in ${(ko)_CT_TASKS}; do
+        _ct_parse "$key"
+        [[ -n "${seen[$_p_icon]}" ]] && { seen[$_p_icon]+=", $key"; continue }
+        seen[$_p_icon]="$key"
+    done
+    # One row per drawing, named by its main key (the one equal to the icon), aliases after.
+    local icon row
+    local -a rows keys
+    for icon in ${(k)seen}; do
+        keys=("${(@s:, :)seen[$icon]}")
+        key="$icon"; (( ${keys[(Ie)$icon]} )) || key="$keys[1]"
+        rows+=("$key|${(j:, :)${(@)keys:#$key}}")
+    done
+    for row in ${(o)rows}; do
+        key="${row%%|*}"; _ct_parse "$key"
+        printf "    \e[38;2;%d;%d;%dm██\e[0m  %-12s %-16s \e[2m%s\e[0m\n" \
+            "$_p_r" "$_p_g" "$_p_b" "$key" "$_p_label" "${row#*|}"
+    done
+    local -a custom
+    local f
+    for f in "${_CT_ICON_DIR}"/*.png(N); do
+        [[ -n "${seen[${f:t:r}]}" ]] || custom+=("${f:t:r}")
+    done
+    if (( $#custom )); then
+        print ""; print -rP -- "  %BGenerated icons%b"
+        print -rC4 -- "${(@)custom/#/    }"
+    fi
+    print ""
+}
+
+_ct_log_show() {
+    if [[ "$1" == clear ]]; then
+        rm -f "$_CT_LOG_FILE"; _ct_say "%F{8}History cleared.%f"; return
+    fi
+    [[ -s "$_CT_LOG_FILE" ]] || { _ct_say "%F{8}No history yet.%f"; return }
+    local n="${1:-20}"
+    [[ "$n" == <-> ]] || { _ct_say "usage: ct log [N] | ct log clear"; return 1 }
+    print ""; print -rP -- "  %BHistory%b"; print ""
+    local line
+    for line in "${(@f)$(tail -n "$n" "$_CT_LOG_FILE")}"; do
+        local -a f=("${(@s:|:)line}")
+        case "$f[2]" in
+            start) printf "  \e[32m▶\e[0m %s  \e[1m%-20s\e[0m  \e[2m%s\e[0m\n" "$f[1]" "${f[3][1,20]}" "${f[6]/#$HOME/~}" ;;
+            end)   _ct_secs_of "$f[4]"; _ct_dur $REPLY
+                   printf "  \e[2m■ %s  %-20s  %s\e[0m\n" "$f[1]" "${f[3][1,20]}" "$REPLY" ;;
+        esac
+    done
+    if [[ -n "$_CT_KEY" ]]; then
+        _ct_tick; _ct_dur $_CT_ACTIVE
+        printf "\n  \e[33m●\e[0m %-16s  \e[1m%-20s\e[0m  %s active\n" "now" "${_CT_CURRENT[1,20]}" "$REPLY"
+    fi
+    print ""
+}
+
+_ct_secs_of() {                     # "754" or v1 "1h 2m" / "5m" / "35s" → REPLY=seconds
+    local v="$1" t
+    if [[ "$v" == <-> ]]; then REPLY=$v; return; fi
+    REPLY=0
+    for t in ${(s: :)v}; do
+        case "$t" in
+            <->h) (( REPLY += ${t%h} * 3600 )) ;;
+            <->m) (( REPLY += ${t%m} * 60 )) ;;
+            <->s) (( REPLY += ${t%s} )) ;;
+        esac
+    done
+}
+
+_ct_read_session() {                # $1=file → assoc _ct_s (task key dir since active seen running …)
+    typeset -gA _ct_s; _ct_s=()
+    local line
+    for line in "${(@f)$(<"$1")}"; do _ct_s[${line%%=*}]="${line#*=}"; done
+    # A command still running has been active since the last hook.
+    if [[ "${_ct_s[running]}" == 1 && "${_ct_s[pid]}" != "$$" ]]; then
+        _ct_now; (( _ct_s[active] += REPLY - _ct_s[seen] ))
+    fi
+}
+
+_ct_sessions() {                    # reply=(live session files)
+    # A shell that died without running zshexit (crash, kill -9) left its file:
+    # write its end to the log from the last state it recorded, then remove it.
+    reply=()
+    local f when
+    for f in "${_CT_SESS_DIR}"/<->(N); do
+        if kill -0 "${f:t}" 2>/dev/null; then reply+=("$f"); continue; fi
+        _ct_read_session "$f"
+        if [[ -n "${_ct_s[key]}" ]]; then
+            _ct_now; strftime -s when '%Y-%m-%d %H:%M' "${_ct_s[seen]:-$REPLY}"
+            print -r -- "$when|end|${_ct_s[task]}|${_ct_s[active]:-0}|${_ct_s[key]}|${_ct_s[dir]}" >> "$_CT_LOG_FILE"
         fi
-        echo -e "\n  \033[33m'$1' points to a missing directory:\033[0m ${dir/#$HOME/~}\n"
+        rm -f "$f"
+    done
+}
+
+_ct_ps() {
+    [[ -n "$_CT_KEY" ]] && { _ct_tick; _ct_session_write }
+    _ct_sessions
+    if (( ! $#reply )); then
+        _ct_say "%F{8}No tagged terminals open.%f"; return
+    fi
+    print ""; print -rP -- "  %BOpen tagged terminals%b"; print ""
+    local f rows=()
+    for f in $reply; do
+        _ct_read_session "$f"
+        rows+=("${(l:10::0:)_ct_s[active]}|${_ct_s[pid]}|${_ct_s[task]}|${_ct_s[dir]}|${_ct_s[seen]}|${_ct_s[tty]}|${_ct_s[running]}")
+    done
+    local row
+    for row in "${(@On)rows}"; do
+        local -a c=("${(@s:|:)row}")
+        _ct_dur $(( 10#$c[1] )); local act=$REPLY
+        _ct_ago "$c[5]"
+        local here=" "; [[ "$c[2]" == "$$" ]] && here=$'\e[33m●\e[0m'
+        local state="idle $REPLY"; [[ "$c[7]" == 1 ]] && state="running"
+        [[ "$c[2]" == "$$" ]] && state="this terminal"
+        printf "  %s \e[1m%-20s\e[0m %8s  \e[2m%-34s %-9s %s\e[0m\n" \
+            "$here" "${c[3][1,20]}" "$act" "${c[4]/#$HOME/~}" "${c[6]#/dev/}" "$state"
+    done
+    print ""
+}
+
+_ct_report() {
+    local range="${1:-week}" days from="" line f k row label
+    local -a fields rows
+    local -A total name
+    local -i sum=0 max=0 secs n width=28
+    case "$range" in
+        today|day) days=1 ;;
+        week)      days=7 ;;
+        month)     days=30 ;;
+        all)       days=0 ;;
+        <->)       days=$range ;;
+        *) _ct_say "usage: ct report [today|week|month|all|N]"; return 1 ;;
+    esac
+    if (( days > 0 )); then
+        _ct_now; strftime -s from '%Y-%m-%d' $(( REPLY - (days - 1) * 86400 ))
+    fi
+    case "$days" in
+        0) label="all time" ;;  1) label="today" ;;  7) label="last week" ;;
+        30) label="last 30 days" ;;  *) label="last $days days" ;;
+    esac
+
+    # Tasks are grouped by key; v1 lines carry no key, so it is derived from the label.
+    if [[ -s "$_CT_LOG_FILE" ]]; then
+        for line in "${(@f)$(<"$_CT_LOG_FILE")}"; do
+            [[ "$line" == *"|end|"* ]] || continue
+            [[ -n "$from" && "${line[1,10]}" < "$from" ]] && continue
+            fields=("${(@s:|:)line}")
+            k="${fields[5]}"; [[ -z "$k" ]] && { _ct_slug "${fields[3]}"; k=$REPLY }
+            _ct_secs_of "${fields[4]}"
+            (( total[$k] += REPLY ))
+            name[$k]="${fields[3]}"
+        done
+    fi
+    # Terminals still open count up to now.
+    [[ -n "$_CT_KEY" ]] && { _ct_tick; _ct_session_write }
+    _ct_sessions
+    for f in $reply; do
+        _ct_read_session "$f"
+        k="${_ct_s[key]}"; [[ -z "$k" ]] && continue
+        (( total[$k] += _ct_s[active] ))
+        name[$k]="${_ct_s[task]}"
+    done
+
+    for k in ${(k)total}; do
+        (( total[$k] > 0 )) || continue
+        rows+=("${(l:10::0:)total[$k]}|$k")
+        (( sum += total[$k] ))
+        (( total[$k] > max )) && max=${total[$k]}
+    done
+    if (( ! $#rows )); then
+        _ct_say "%F{8}Nothing tracked ($label).%f"; return
+    fi
+    _ct_dur $sum
+    print ""; print -rP -- "  %BActive time, $label%b  %F{8}$REPLY across ${#rows} task${${${#rows}:#1}:+s}%f"; print ""
+    for row in "${(@On)rows}"; do
+        secs=$(( 10#${row%%|*} )); k="${row#*|}"
+        n=$(( (secs * width + max - 1) / max ))
+        _ct_dur $secs
+        printf "  %-22s %8s  \e[36m%s\e[0m\n" "${name[$k][1,22]}" "$REPLY" "${(l:n::█:)}"
+    done
+    _ct_say "%F{8}Time per terminal: two terminals on one task both count.%f"
+}
+
+_ct_go() {
+    if [[ -z "$1" ]]; then
+        print ""; print -rP -- "  %Bct go <name>%b jumps to:"; print ""; _ct_dir_list; print ""; return 0
+    fi
+    local key
+    if [[ -n "${_CT_TASKS[${1:l}]}" ]]; then key="${1:l}"; else _ct_slug "$1"; key=$REPLY; fi
+    if ! _ct_dir_lookup "$key"; then
+        _ct_esc "$1"; _ct_say "%F{8}No directory saved for '$REPLY'. Tag it there first:%f ct $REPLY"
+        _ct_dir_list; print ""; return 1
+    fi
+    if [[ ! -d "$REPLY" ]]; then
+        local gone="${REPLY/#$HOME/~}"; _ct_esc "$1"; local n=$REPLY; _ct_esc "$gone"
+        _ct_say "%F{3}'$n' points to a directory that is gone:%f $REPLY"
         return 1
     fi
-
-    echo -e "\n  \033[2mNo saved location for '$1'. Tag it there first:\033[0m  ct $1\n"
-    echo -e "  \033[1mSaved:\033[0m"
-    _ct_dir_list
-    echo ""
-    return 1
+    cd "$REPLY" && _ct_tag "$1"
 }
 
-_cw_complete() {
-    local -a names
-    [[ -f "$_CT_DIRS_FILE" ]] && names=("${(@f)$(cut -d'|' -f1 "$_CT_DIRS_FILE" 2>/dev/null)}")
-    _describe 'saved location' names
+_ct_context() {
+    [[ -z "$_CT_KEY" ]] && return 0
+    _ct_tick
+    print -rl -- "task=$_CT_CURRENT" "key=$_CT_KEY" "dir=$PWD" "active=$_CT_ACTIVE" "since=$_CT_SINCE" "pid=$$"
 }
-compdef _cw_complete cw 2>/dev/null
+
+_ct_delete() {
+    [[ -z "$1" ]] && { _ct_say "usage: ct delete <name>"; return 1 }
+    _ct_slug "${1:l}"
+    if [[ -f "${_CT_ICON_DIR}/${REPLY}.png" ]]; then
+        rm -f "${_CT_ICON_DIR}/${REPLY}.png"; _ct_say "%F{8}Deleted icon: $REPLY%f"
+    else
+        _ct_say "%F{8}No icon named $REPLY%f"; return 1
+    fi
+}
+
+_ct_icons() {
+    [[ "$1" == refresh ]] || { _ct_say "usage: ct icons refresh"; return 1 }
+    _ct_py && [[ -f "${_CT_DIR}/gen-icons.py" && -d "$_CT_ICON_DIR" ]] || { _ct_say "%F{8}No icons to refresh.%f"; return 0 }
+    local out; out="$(python3 "${_CT_DIR}/gen-icons.py" --refresh "$_CT_ICON_DIR")" || return 1
+    if [[ -n "$out" ]]; then print "\n  Re-rendered:\n$out\n"; else _ct_say "%F{8}All icons are current.%f"; fi
+    [[ -n "$_CT_KEY" ]] && _ct_apply quiet
+}
+
+# ─── Entry points ────────────────────────────────────────────────
+
+ct() {
+    local cmd="${1:l}"
+    case "$cmd" in
+        "")                  _ct_status ;;
+        help|-h|--help)      _ct_help ;;
+        version|-v|--version) print "ct $CT_VERSION" ;;
+        clear|reset)         _ct_untag; _ct_say "%F{8}Cleared.%f" ;;
+        list|ls)             _ct_list ;;
+        log)                 _ct_log_show "$2" ;;
+        delete|rm)           _ct_delete "$2" ;;
+        context)             _ct_context ;;
+        go)                  _ct_go "$2" ;;
+        ps)                  _ct_ps ;;
+        report)              _ct_report "$2" ;;
+        icons)               _ct_icons "$2" ;;
+        *)
+            if [[ "$*" =~ ^[[:space:]]*$ ]]; then _ct_status; return; fi
+            _ct_tag "$*"
+            ;;
+    esac
+}
+
+# `cw` is a short alias for `ct go`. If something else already defines cw
+# (a project jumper of your own), that one wins and ct leaves it alone.
+if (( ! $+functions[cw] )) || [[ "$functions_source[cw]" == "${(%):-%x}" ]]; then
+    _CT_OWNS_CW=1
+    cw() {
+        case "${1:l}" in
+            "") _ct_go ;;
+            *) if (( ${_CT_RESERVED[(Ie)${1:l}]} )); then ct "$@"; else _ct_go "$*"; fi ;;
+        esac
+    }
+fi
+
+# ─── Completion ──────────────────────────────────────────────────
+
+_ct_saved_keys() {
+    reply=()
+    [[ -f "$_CT_DIRS_FILE" ]] && reply=("${(@)${(@f)$(<"$_CT_DIRS_FILE")}%%|*}")
+}
+
+_ct_complete() {
+    if (( CURRENT == 2 )); then
+        local -a subs tasks
+        subs=(
+            'go:jump to a saved directory' 'ps:open tagged terminals' 'report:active time per task'
+            'log:history' 'list:pre-built tasks and icons' 'clear:remove the tag'
+            'context:key=value output' 'delete:delete a generated icon' 'icons:refresh icons'
+            'help:all commands' 'version:show version'
+        )
+        _ct_saved_keys
+        tasks=(${(k)_CT_TASKS} $reply)
+        local f; for f in "${_CT_ICON_DIR}"/*.png(N); do tasks+=("${f:t:r}"); done
+        _describe -t commands 'command' subs
+        _describe -t tasks 'task' tasks
+        return
+    fi
+    case "${words[2]:l}" in
+        go)     _ct_saved_keys; _describe 'saved directory' reply ;;
+        report) local -a r=(today week month all); _describe 'range' r ;;
+        icons)  local -a r=(refresh); _describe 'action' r ;;
+        log)    local -a r=(clear); _describe 'action' r ;;
+        delete|rm) local -a ic; local f
+                for f in "${_CT_ICON_DIR}"/*.png(N); do ic+=("${f:t:r}"); done
+                _describe 'icon' ic ;;
+    esac
+}
+
+_ct_cw_complete() { _ct_saved_keys; _describe 'saved directory' reply }
+
+_ct_compdef() {
+    (( $+functions[compdef] )) || return 1
+    compdef _ct_complete ct
+    (( ${+_CT_OWNS_CW} )) && [[ "$functions_source[cw]" == "$_CT_SELF" ]] && compdef _ct_cw_complete cw
+    add-zsh-hook -d precmd _ct_compdef
+    return 0
+}
+_CT_SELF="${(%):-%x}"
+# compinit often runs after this file is sourced: register on the first prompt then.
+_ct_compdef || add-zsh-hook precmd _ct_compdef
+
+# ─── Start-up ────────────────────────────────────────────────────
+
+if [[ -o interactive && -z "$_CT_KEY" ]]; then
+    if [[ -f "${_CT_SESS_DIR}/$$" ]]; then
+        # Same pid, fresh shell: `exec zsh` replaced the tagged one. Carry the tag over.
+        _ct_read_session "${_CT_SESS_DIR}/$$"
+        if [[ -n "${_ct_s[key]}" ]]; then
+            _CT_KEY="${_ct_s[key]}" _CT_CURRENT="${_ct_s[task]}" _CT_ACTIVE="${_ct_s[active]:-0}"
+            _CT_SINCE="${_ct_s[since]:-0}" _CT_RUNNING=0
+            _ct_now; _CT_MARK=$REPLY
+            _ct_apply quiet
+            _ct_export
+        fi
+    elif [[ -n "$CT_AUTO" ]] && _ct_auto_match; then
+        # A new shell that starts inside a saved directory picks up its tag.
+        _ct_tag "$REPLY" quiet
+    fi
+fi
+true

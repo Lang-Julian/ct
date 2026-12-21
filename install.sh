@@ -1,83 +1,70 @@
 #!/usr/bin/env bash
-set -e
+# ct installer.   ./install.sh            install or upgrade
+#                 ./install.sh --uninstall remove ct (keeps ~/.ct/log unless you delete it)
+set -euo pipefail
 
-CT_DIR="$HOME/.ct"
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CT_DIR="${CT_DIR:-$HOME/.ct}"
+SRC="$(cd "$(dirname "$0")" && pwd)"
+RC="${ZDOTDIR:-$HOME}/.zshrc"
+MARK="# ct — context tag (https://github.com/Lang-Julian/ct)"
+LINE='[[ -f "$HOME/.ct/ct.zsh" ]] && source "$HOME/.ct/ct.zsh"'
 
-# Colors
-R='\033[0m' B='\033[1;34m' G='\033[1;32m' Y='\033[1;33m' D='\033[2m' W='\033[1;37m'
+R=$'\e[0m' B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' D=$'\e[2m'
+ok()   { printf '  %s✓%s %s\n' "$G" "$R" "$1"; }
+note() { printf '  %s%s%s\n' "$D" "$1" "$R"; }
 
-echo ""
-echo -e "${B}        ┌──────────────────────────────┐${R}"
-echo -e "${B}        │                              │${R}"
-echo -e "${B}        │    ${W}██████╗ ████████╗${B}         │${R}"
-echo -e "${B}        │    ${W}██╔════╝ ╚══██╔══╝${B}         │${R}"
-echo -e "${B}        │    ${W}██║        ██║${B}            │${R}"
-echo -e "${B}        │    ${W}██║        ██║${B}            │${R}"
-echo -e "${B}        │    ${W}╚██████╗   ██║${B}            │${R}"
-echo -e "${B}        │     ${W}╚═════╝   ╚═╝${B}            │${R}"
-echo -e "${B}        │                              │${R}"
-echo -e "${B}        │  ${D}context tag ${R}${D}— tag terminals,${B}  │${R}"
-echo -e "${B}        │  ${D}not tabs.${B}                    │${R}"
-echo -e "${B}        │                              │${R}"
-echo -e "${B}        └──────────────────────────────┘${R}"
-echo ""
-
-# ── Check zsh
-if ! command -v zsh &>/dev/null; then
-    echo -e "  ${Y}error: ct requires zsh${R}"
-    exit 1
-fi
-
-# ── Install files
-mkdir -p "$CT_DIR/icons"
-cp "$SCRIPT_DIR/ct.zsh" "$CT_DIR/ct.zsh"
-cp "$SCRIPT_DIR/gen-icons.py" "$CT_DIR/gen-icons.py"
-chmod +x "$CT_DIR/gen-icons.py"
-echo -e "  ${G}✓${R} Installed to ${D}$CT_DIR${R}"
-
-# ── Generate pre-built icons
-if python3 -c "from PIL import Image" 2>/dev/null; then
-    echo -ne "  ${D}Generating icons${R}"
-    for name in deploy api web infra security data docs; do
-        python3 "$CT_DIR/gen-icons.py" --task "$name" --out "$CT_DIR/icons/${name}.png" 2>/dev/null
-        echo -ne "${G}.${R}"
-    done
-    echo -e " ${G}✓${R}"
-else
-    echo ""
-    echo -e "  ${Y}Optional:${R} pip install Pillow"
-    echo -e "  ${D}Enables background images in iTerm2/WezTerm.${R}"
-    echo -e "  ${D}Without it: badge + tab color + ASCII art still work.${R}"
-fi
-
-# ── Shell config
-SOURCE_LINE='[[ -f "$HOME/.ct/ct.zsh" ]] && source "$HOME/.ct/ct.zsh"'
-
-if [[ -f "$HOME/.zshrc" ]]; then
-    if grep -qF ".ct/ct.zsh" "$HOME/.zshrc" 2>/dev/null; then
-        echo -e "  ${G}✓${R} .zshrc already configured"
-    else
-        echo "" >> "$HOME/.zshrc"
-        echo "# ct — context tag (https://github.com/Lang-Julian/ct)" >> "$HOME/.zshrc"
-        echo "$SOURCE_LINE" >> "$HOME/.zshrc"
-        echo -e "  ${G}✓${R} Added to .zshrc"
+if [[ "${1:-}" == "--uninstall" ]]; then
+    if [[ -f "$RC" ]] && grep -qF ".ct/ct.zsh" "$RC"; then
+        cp "$RC" "$RC.ct-backup"
+        grep -vF ".ct/ct.zsh" "$RC" | grep -vxF "$MARK" > "$RC.ct-tmp" || true
+        mv "$RC.ct-tmp" "$RC"
+        ok "Removed the source line from $RC (backup: $RC.ct-backup)"
     fi
-else
-    echo ""
-    echo -e "  Add to your ${W}.zshrc${R}:"
-    echo -e "    $SOURCE_LINE"
+    rm -f "$CT_DIR/ct.zsh" "$CT_DIR/gen-icons.py" "$CT_DIR/context"
+    rm -rf "$CT_DIR/icons" "$CT_DIR/sessions"
+    ok "Removed ct from $CT_DIR"
+    note "Kept your history and saved directories: $CT_DIR/log, $CT_DIR/dirs (rm -rf $CT_DIR to drop them)"
+    note "Open a new terminal to finish."
+    exit 0
 fi
 
-echo ""
-echo -e "  ${W}Ready.${R} Activate now:"
-echo ""
-echo -e "    ${G}source ~/.ct/ct.zsh${R}"
-echo ""
-echo -e "  Then:"
-echo ""
-echo -e "    ${W}ct deploy${R}       ${D}# tag this terminal${R}"
-echo -e "    ${W}ct${R}              ${D}# show current task${R}"
-echo -e "    ${W}ct clear${R}        ${D}# reset${R}"
-echo -e "    ${W}ct help${R}         ${D}# full help${R}"
-echo ""
+command -v zsh >/dev/null || { printf '  %sct needs zsh%s\n' "$Y" "$R"; exit 1; }
+
+printf '\n  %sct%s · tag terminals, not tabs\n\n' "$B" "$R"
+
+old=""
+[[ -f "$CT_DIR/ct.zsh" ]] && old="$(sed -n 's/^CT_VERSION="\(.*\)"/\1/p' "$CT_DIR/ct.zsh" | head -1)"
+new="$(sed -n 's/^CT_VERSION="\(.*\)"/\1/p' "$SRC/ct.zsh" | head -1)"
+
+mkdir -p "$CT_DIR/icons"
+cp "$SRC/ct.zsh" "$CT_DIR/ct.zsh"
+cp "$SRC/gen-icons.py" "$CT_DIR/gen-icons.py"
+chmod +x "$CT_DIR/gen-icons.py"
+if [[ -n "$old" && "$old" != "$new" ]]; then ok "Upgraded $old → $new in $CT_DIR"; else ok "Installed $new in $CT_DIR"; fi
+
+if command -v python3 >/dev/null && python3 -c 'import PIL' 2>/dev/null; then
+    python3 "$CT_DIR/gen-icons.py" --all --dir "$CT_DIR/icons" >/dev/null
+    refreshed="$(python3 "$CT_DIR/gen-icons.py" --refresh "$CT_DIR/icons" | wc -l | tr -d ' ')"
+    if [[ "$refreshed" != 0 ]]; then ok "Icons ready ($refreshed re-rendered in the new style)"; else ok "Icons ready"; fi
+else
+    printf '  %s!%s Background images need Pillow: python3 -m pip install --user Pillow\n' "$Y" "$R"
+    note "Without it, badge, tab colour, title and timer still work."
+fi
+
+if [[ -f "$RC" ]] && grep -qF ".ct/ct.zsh" "$RC"; then
+    ok "$RC already loads ct"
+else
+    printf '\n%s\n%s\n' "$MARK" "$LINE" >> "$RC"
+    ok "Added ct to $RC"
+fi
+
+cat <<EOF
+
+  ${B}Open a new terminal${R}, or run:  source ~/.ct/ct.zsh
+
+    ct deploy      tag this terminal
+    ct ps          every tagged terminal
+    ct report      time per task
+    ct help        everything else
+
+EOF
