@@ -2,6 +2,7 @@
 
 # CT_IDLE=600      # seconds at an untouched prompt before it counts as away
 # CT_AUTO=1        # tag automatically when you cd into a directory you tagged before
+# CT_ITERM_ALLOW=1 # let iTerm2 show ct's own icons without asking (set by: ct iterm allow)
 
 # Your own tasks with a fixed label and colour.
 # Format: key  "Label;R;G;B;icon"   (icon = ~/.ct/icons/<icon>.png, drawn on first use;

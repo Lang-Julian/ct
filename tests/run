@@ -1,8 +1,11 @@
 #!/bin/sh
-# Run every test: ./tests/run
+# Run every test: ./tests/run        (CT_TEST_NETWORK=1 also tests the Pillow download)
 set -e
 cd "$(dirname "$0")/.."
 zsh -n ct.zsh
+zsh -n ct.plugin.zsh
 bash -n install.sh
+if command -v shellcheck >/dev/null 2>&1; then shellcheck --severity=warning install.sh tests/test_install.sh; fi
 zsh -f tests/test_ct.zsh
+bash tests/test_install.sh
 python3 -m unittest discover -s tests -p 'test_*.py' -q

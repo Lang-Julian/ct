@@ -12,7 +12,7 @@
 #   ct report      active time per task
 #   ct help        everything else
 
-CT_VERSION="2.0.0"
+CT_VERSION="2.1.0"
 
 zmodload zsh/datetime 2>/dev/null
 
@@ -51,7 +51,7 @@ _CT_TASKS=(
 [[ -f "${_CT_DIR}/config.zsh" ]] && source "${_CT_DIR}/config.zsh"
 
 _CT_RESERVED=(help -h --help version -v --version clear reset list ls log delete rm
-              context go ps report icons)
+              context go ps report icons iterm doctor update upgrade)
 
 # ─── Small pure-zsh helpers (no forks: they run on every prompt) ─
 
@@ -286,32 +286,119 @@ add-zsh-hook zshexit _ct_zshexit
 
 # ─── Icons ───────────────────────────────────────────────────────
 
-_ct_py() { command -v python3 >/dev/null 2>&1 }
+# ct.zsh may run from ~/.ct (install.sh) or from a plugin manager's checkout.
+_CT_HOME="${${(%):-%x}:A:h}"
+
+_ct_gen() {                         # REPLY = path of gen-icons.py
+    REPLY="${_CT_DIR}/gen-icons.py"
+    [[ -f "$REPLY" ]] || REPLY="${_CT_HOME}/gen-icons.py"
+    [[ -f "$REPLY" ]]
+}
+
+_ct_py() {                          # REPLY = python with Pillow if ct has one (install.sh's venv)
+    if [[ -x "${_CT_DIR}/venv/bin/python3" ]]; then REPLY="${_CT_DIR}/venv/bin/python3"
+    elif (( $+commands[python3] )); then REPLY=python3
+    else REPLY=""; return 1; fi
+}
 
 _ct_icon() {                        # $1=icon name → REPLY=path (generated once, then cached)
     _ct_slug "$1"
-    local png="${_CT_ICON_DIR}/${REPLY}.png" name="$REPLY"
+    local png="${_CT_ICON_DIR}/${REPLY}.png" name="$REPLY" py gen
     REPLY=""
     if [[ -f "$png" ]]; then REPLY="$png"; return 0; fi
-    _ct_py && [[ -f "${_CT_DIR}/gen-icons.py" ]] || return 1
-    if ! python3 -c 'import PIL' 2>/dev/null; then
+    _ct_gen || return 1; gen=$REPLY
+    _ct_py || return 1; py=$REPLY
+    if ! "$py" -c 'import PIL' 2>/dev/null; then
         if [[ ! -f "${_CT_DIR}/.pillow-warned" ]]; then
-            print -rP -- "  %F{3}Background images need Pillow:%f python3 -m pip install --user Pillow" >&2
+            print -rP -- "  %F{3}No background images:%f Pillow is missing. %Bct doctor%b shows how to fix it." >&2
+            [[ -d "$_CT_DIR" ]] || mkdir -p "$_CT_DIR"
             : >| "${_CT_DIR}/.pillow-warned"
         fi
         return 1
     fi
     [[ -d "$_CT_ICON_DIR" ]] || mkdir -p "$_CT_ICON_DIR"
-    python3 "${_CT_DIR}/gen-icons.py" --task "$name" --out "$png" 2>/dev/null
+    "$py" "$gen" --task "$name" --out "$png" 2>/dev/null
     [[ -f "$png" ]] && REPLY="$png"
+}
+
+# ─── iTerm2: show ct's own icons without asking each time ───────
+# iTerm2 asks before a program sets a background image and remembers "Always"
+# per file, in the AlwaysAllowBackgroundImage list of its settings. With
+# CT_ITERM_ALLOW=1 (asked by install.sh, or `ct iterm allow`), ct adds the icons
+# it draws itself (files in ~/.ct/icons) to that list. Nothing else is added.
+
+_CT_ITERM_DOMAIN=com.googlecode.iterm2
+_CT_ITERM_KEY=AlwaysAllowBackgroundImage
+
+_ct_iterm() { [[ "$TERM_PROGRAM" == iTerm.app || "$LC_TERMINAL" == iTerm2 ]] }
+
+_ct_iterm_allow_file() {            # $1=png → added to iTerm2's list once
+    [[ -n "$CT_ITERM_ALLOW" && "$1" == "${_CT_ICON_DIR}/"* ]] || return 0
+    (( $+commands[defaults] || $+functions[defaults] )) || return 0
+    local done="${_CT_DIR}/iterm-allowed" line
+    if [[ -f "$done" ]]; then
+        for line in "${(@f)$(<"$done")}"; do [[ "$line" == "$1" ]] && return 0; done
+    fi
+    defaults write "$_CT_ITERM_DOMAIN" "$_CT_ITERM_KEY" -array-add "$1" 2>/dev/null &&
+        print -r -- "$1" >> "$done"
+}
+
+_ct_iterm_forget() {                # remove every path ct added; leaves the rest of the list
+    local done="${_CT_DIR}/iterm-allowed"
+    [[ -s "$done" ]] || return 0
+    (( $+commands[defaults] || $+functions[defaults] )) || return 0
+    _ct_py || return 1
+    local -a keep
+    keep=("${(@f)$(defaults export "$_CT_ITERM_DOMAIN" - 2>/dev/null | "$REPLY" -c '
+import plistlib, sys
+mine = set(open(sys.argv[1]).read().split("\n"))
+data = plistlib.loads(sys.stdin.buffer.read() or plistlib.dumps({}))
+for p in data.get(sys.argv[2], []):
+    if p not in mine:
+        print(p)
+' "$done" "$_CT_ITERM_KEY")}")
+    keep=("${(@)keep:#}")
+    if (( $#keep )); then
+        defaults write "$_CT_ITERM_DOMAIN" "$_CT_ITERM_KEY" -array "${keep[@]}"
+    else
+        defaults delete "$_CT_ITERM_DOMAIN" "$_CT_ITERM_KEY" 2>/dev/null
+    fi
+    rm -f "$done"
+}
+
+_ct_config_set() {                  # $1=NAME $2=value|"" → line in ~/.ct/config.zsh
+    local cfg="${_CT_DIR}/config.zsh"
+    local -a lines
+    [[ -f "$cfg" ]] && lines=("${(@f)$(<"$cfg")}")
+    lines=("${(@)lines:#$1=*}")
+    [[ -n "$2" ]] && lines+=("$1=$2")
+    [[ -d "$_CT_DIR" ]] || mkdir -p "$_CT_DIR"
+    print -rl -- "${lines[@]}" > "$cfg"
+}
+
+_ct_iterm_cmd() {
+    case "$1" in
+        allow)
+            _ct_config_set CT_ITERM_ALLOW 1; CT_ITERM_ALLOW=1
+            local f n=0
+            for f in "${_CT_ICON_DIR}"/*.png(N); do _ct_iterm_allow_file "$f"; (( n++ )); done
+            _ct_say "iTerm2 shows ct's icons without asking from now on %F{8}($n allowed; undo: ct iterm forget)%f"
+            [[ -n "$_CT_KEY" ]] && _ct_apply quiet ;;
+        forget)
+            _ct_iterm_forget; _ct_config_set CT_ITERM_ALLOW ""; unset CT_ITERM_ALLOW
+            _ct_say "Removed ct's icons from iTerm2's list. iTerm2 asks again before showing one." ;;
+        *)
+            _ct_say "usage: ct iterm allow | ct iterm forget"; return 1 ;;
+    esac
 }
 
 typeset -gA _CT_RGB_CACHE
 _ct_rgb() {                         # $1=key → REPLY="r;g;b" (same hash as the icon)
     REPLY="${_CT_RGB_CACHE[$1]}"
     [[ -n "$REPLY" ]] && return
-    if _ct_py && [[ -f "${_CT_DIR}/gen-icons.py" ]]; then
-        REPLY="$(python3 "${_CT_DIR}/gen-icons.py" --rgb "$1" 2>/dev/null)"
+    local gen
+    if _ct_gen && gen=$REPLY && _ct_py; then
+        REPLY="$("$REPLY" "$gen" --rgb "$1" 2>/dev/null)"
     fi
     [[ "$REPLY" == <->\;<->\;<-> ]] || REPLY="120;120;180"
     _CT_RGB_CACHE[$1]="$REPLY"
@@ -387,7 +474,10 @@ _ct_apply() {                       # paint the current task (visuals only)
         r=$c[1] g=$c[2] b=$c[3] icon=$_CT_KEY
     fi
     if _ct_rich; then
-        _ct_icon "$icon" && _ct_bg_image "$REPLY"
+        if _ct_icon "$icon"; then
+            _ct_iterm && _ct_iterm_allow_file "$REPLY"
+            _ct_bg_image "$REPLY"
+        fi
         _ct_tab_color "$r" "$g" "$b"
     elif [[ "$1" != quiet ]]; then
         _ct_ascii "$_CT_KEY" "$_CT_CURRENT"
@@ -487,6 +577,12 @@ _ct_help() {
   ICONS
     ct delete <name>   Delete a generated icon (made again on next use)
     ct icons refresh   Re-render icons from an older ct
+    ct iterm allow     Let iTerm2 show ct's own icons without asking each time
+    ct iterm forget    Undo that
+
+  MAINTAIN
+    ct doctor          Check the setup and say how to fix what is missing
+    ct update          Install the latest release
 
   ACTIVE TIME
     Time a command runs counts (claude, vim, a test run). Time sitting at
@@ -727,10 +823,95 @@ _ct_delete() {
 
 _ct_icons() {
     [[ "$1" == refresh ]] || { _ct_say "usage: ct icons refresh"; return 1 }
-    _ct_py && [[ -f "${_CT_DIR}/gen-icons.py" && -d "$_CT_ICON_DIR" ]] || { _ct_say "%F{8}No icons to refresh.%f"; return 0 }
-    local out; out="$(python3 "${_CT_DIR}/gen-icons.py" --refresh "$_CT_ICON_DIR")" || return 1
+    local gen
+    _ct_gen && gen=$REPLY && _ct_py && [[ -d "$_CT_ICON_DIR" ]] || { _ct_say "%F{8}No icons to refresh.%f"; return 0 }
+    local out; out="$("$REPLY" "$gen" --refresh "$_CT_ICON_DIR")" || return 1
     if [[ -n "$out" ]]; then print "\n  Re-rendered:\n$out\n"; else _ct_say "%F{8}All icons are current.%f"; fi
     [[ -n "$_CT_KEY" ]] && _ct_apply quiet
+}
+
+_ct_doctor() {
+    local ok=$'\e[32m✓\e[0m' warn=$'\e[33m!\e[0m' bad=$'\e[31m✗\e[0m' dim=$'\e[2m' r=$'\e[0m'
+    local -i problems=0
+    _d() { printf "  %s %-14s %s\n" "$1" "$2" "$3"; [[ -n "$4" ]] && printf "    %s→ %s%s\n" "$dim" "$4" "$r"; [[ "$1" != "$ok" ]] && (( problems++ )); return 0 }
+    print ""; print -rP -- "  %Bct doctor%b  %F{8}ct $CT_VERSION · zsh $ZSH_VERSION · ${OSTYPE}%f"; print ""
+
+    if [[ "$_CT_HOME" == "${_CT_DIR:A}" ]]; then _d "$ok" install "${_CT_HOME/#$HOME/~} (install.sh)"
+    else _d "$ok" install "${_CT_HOME/#$HOME/~} (plugin manager or checkout)"; fi
+
+    autoload -Uz is-at-least
+    if is-at-least 5.4; then _d "$ok" zsh "$ZSH_VERSION"
+    else _d "$bad" zsh "$ZSH_VERSION is too old" "ct needs zsh 5.4 or newer"; fi
+
+    local -a missing=()
+    (( ${precmd_functions[(Ie)_ct_precmd]} ))   || missing+=(precmd)
+    (( ${preexec_functions[(Ie)_ct_preexec]} )) || missing+=(preexec)
+    (( ${zshexit_functions[(Ie)_ct_zshexit]} )) || missing+=(zshexit)
+    if (( $#missing )); then _d "$bad" hooks "not registered: ${(j:, :)missing}" "source ct.zsh from ~/.zshrc, not from a subshell"
+    else _d "$ok" hooks "precmd, preexec, chpwd, zshexit"; fi
+
+    [[ -w "${_CT_DIR}" || ( ! -e "${_CT_DIR}" && -w "${_CT_DIR:h}" ) ]] &&
+        _d "$ok" storage "${_CT_DIR/#$HOME/~}" ||
+        _d "$bad" storage "${_CT_DIR/#$HOME/~} is not writable" "check its owner: ls -ld ${_CT_DIR}"
+
+    local term="${TERM_PROGRAM:-unknown}"; [[ -n "$TMUX" ]] && term+=" in tmux"
+    if _ct_rich; then _d "$ok" terminal "$term: watermark, badge, tab colour, title"
+    else _d "$warn" terminal "$term: title, timer and history only" "watermark, badge and tab colour need iTerm2"; fi
+
+    if [[ -n "$TMUX" ]] && _ct_rich; then
+        local pass; pass="$(tmux show -gv allow-passthrough 2>/dev/null)"
+        if [[ "$pass" == (on|all) ]]; then _d "$ok" tmux "allow-passthrough $pass"
+        else _d "$warn" tmux "passthrough is off, so iTerm2 never sees the visuals" "add 'set -g allow-passthrough on' to ~/.tmux.conf, then: tmux source ~/.tmux.conf"; fi
+    fi
+
+    local gen py=""
+    if _ct_gen; then gen=$REPLY; _d "$ok" generator "${gen/#$HOME/~}"
+    else _d "$bad" generator "gen-icons.py not found" "reinstall: ct update"; fi
+    if _ct_py; then
+        py=$REPLY
+        local pv; pv="$("$py" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)"
+        _d "$ok" python "$py $pv"
+        if "$py" -c 'import PIL' 2>/dev/null; then
+            _d "$ok" pillow "$("$py" -c 'import PIL; print(PIL.__version__)' 2>/dev/null)"
+        else
+            _d "$warn" pillow "missing: no background images" \
+                "python3 -m pip install --user Pillow, or rerun the installer (it offers a private copy): curl -fsSL https://raw.githubusercontent.com/${CT_REPO:-Lang-Julian/ct}/main/install.sh | bash"
+        fi
+    else
+        _d "$warn" python "python3 not found: no background images or task colours" "install Python 3, then: ct update"
+    fi
+
+    if _ct_iterm; then
+        local n=0 f; for f in "${_CT_ICON_DIR}"/*.png(N); do (( n++ )); done
+        if [[ -n "$CT_ITERM_ALLOW" ]]; then
+            local a=0; [[ -s "${_CT_DIR}/iterm-allowed" ]] && a=${#${(@f)"$(<"${_CT_DIR}/iterm-allowed")"}}
+            _d "$ok" iterm2 "shows ct's icons without asking ($a allowed)"
+        else
+            _d "$warn" iterm2 "asks before showing each new icon" "let ct allow its own icons: ct iterm allow"
+        fi
+    fi
+
+    if (( $+functions[cw] )); then
+        [[ "$functions_source[cw]" == "$_CT_SELF" ]] && _d "$ok" cw "ct go" || _d "$ok" cw "yours (${functions_source[cw]/#$HOME/~}); ct go works the same"
+    fi
+
+    print ""
+    if (( problems == 1 )); then print -rP -- "  %F{3}1 thing to look at.%f"
+    elif (( problems )); then print -rP -- "  %F{3}$problems things to look at.%f"
+    else print -rP -- "  %F{2}All good.%f"; fi
+    print ""
+    unfunction _d
+}
+
+_ct_update() {
+    if [[ "$_CT_HOME" != "${_CT_DIR:A}" ]]; then
+        _ct_say "ct was loaded from ${_CT_HOME/#$HOME/~}: update it with your plugin manager (or git pull there)."
+        return 1
+    fi
+    (( $+commands[curl] )) || { _ct_say "ct update needs curl."; return 1 }
+    curl -fsSL "https://raw.githubusercontent.com/${CT_REPO:-Lang-Julian/ct}/main/install.sh" |
+        CT_DIR="$_CT_DIR" bash -s -- --update || return
+    source "${_CT_DIR}/ct.zsh"
 }
 
 # ─── Entry points ────────────────────────────────────────────────
@@ -750,6 +931,9 @@ ct() {
         ps)                  _ct_ps ;;
         report)              _ct_report "$2" ;;
         icons)               _ct_icons "$2" ;;
+        iterm)               _ct_iterm_cmd "$2" ;;
+        doctor)              _ct_doctor ;;
+        update|upgrade)      _ct_update ;;
         *)
             if [[ "$*" =~ ^[[:space:]]*$ ]]; then _ct_status; return; fi
             _ct_tag "$*"
@@ -783,6 +967,7 @@ _ct_complete() {
             'go:jump to a saved directory' 'ps:open tagged terminals' 'report:active time per task'
             'log:history' 'list:pre-built tasks and icons' 'clear:remove the tag'
             'context:key=value output' 'delete:delete a generated icon' 'icons:refresh icons'
+            'iterm:iTerm2 icon permission' 'doctor:check the setup' 'update:install the latest release'
             'help:all commands' 'version:show version'
         )
         _ct_saved_keys
@@ -796,6 +981,7 @@ _ct_complete() {
         go)     _ct_saved_keys; _describe 'saved directory' reply ;;
         report) local -a r=(today week month all); _describe 'range' r ;;
         icons)  local -a r=(refresh); _describe 'action' r ;;
+        iterm)  local -a r=(allow forget); _describe 'action' r ;;
         log)    local -a r=(clear); _describe 'action' r ;;
         delete|rm) local -a ic; local f
                 for f in "${_CT_ICON_DIR}"/*.png(N); do ic+=("${f:t:r}"); done

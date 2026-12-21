@@ -1,0 +1,29 @@
+name: Bug report
+description: Something does not work as described
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ct deploy
+        2. …
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `ct doctor`
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: terminal
+    attributes:
+      label: Terminal (and tmux version, if any)
+      placeholder: iTerm2 3.6.6, tmux 3.5a
