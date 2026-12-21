@@ -3,6 +3,7 @@ name: test
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -20,7 +21,26 @@ jobs:
       - name: Install zsh
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh fonts-dejavu-core
-      - name: Install Pillow
-        run: python3 -m pip install --user --break-system-packages Pillow 2>/dev/null || python3 -m pip install --user Pillow
       - name: Test
-        run: ./tests/run
+        run: CT_TEST_NETWORK=1 ./tests/run
+
+  # What a new user runs: the one-line install, straight from GitHub.
+  install-from-github:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Install zsh
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh
+      - name: curl | bash
+        env:
+          CT_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          CT_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          export HOME="$(mktemp -d)"
+          touch "$HOME/.zshrc"
+          curl -fsSL "https://raw.githubusercontent.com/$CT_REPO/$CT_REF/install.sh" | bash -s -- --yes --no-iterm
+          zsh -ic 'ct version && ct demo-task && ct ps && ct doctor'

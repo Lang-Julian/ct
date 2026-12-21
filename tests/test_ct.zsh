@@ -237,6 +237,61 @@ plain "$(ct list)"
 row=""; for l in "${(@f)REPLY}"; do [[ "$l" == *Frontend* ]] && row="${(j: :)${=l}}"; done
 eq "list: aliases grouped" "$row" "██ web Frontend frontend, site"
 
+# ── iTerm2 allow list (with a stand-in for macOS `defaults`) ──────
+reset_state
+FAKE_PREFS="$TMP/prefs"; : > "$FAKE_PREFS"
+defaults() {
+    case "$1 $3" in
+        "write AlwaysAllowBackgroundImage")
+            if [[ "$4" == -array-add ]]; then print -r -- "$5" >> "$FAKE_PREFS"
+            else shift 4; print -rl -- "$@" > "$FAKE_PREFS"; fi ;;
+        "delete AlwaysAllowBackgroundImage") : > "$FAKE_PREFS" ;;
+        "export -")
+            "$CT_PY" -c '
+import plistlib, sys
+items = [l for l in open(sys.argv[1]).read().split("\n") if l]
+sys.stdout.buffer.write(plistlib.dumps({"AlwaysAllowBackgroundImage": items, "Other": 1}))' "$FAKE_PREFS" ;;
+    esac
+}
+CT_PY=python3
+print -r -- "/somewhere/else.png" >> "$FAKE_PREFS"          # an entry that is not ct's
+mkdir -p "$CT_DIR/icons"; : > "$CT_DIR/icons/one.png"; : > "$CT_DIR/icons/two.png"
+_ct_iterm_allow_file "$CT_DIR/icons/one.png"
+eq "iterm: off by default" "$(<"$FAKE_PREFS")" "/somewhere/else.png"
+ct iterm allow >/dev/null
+has "iterm allow: config written" "$(<"$CT_DIR/config.zsh")" "CT_ITERM_ALLOW=1"
+has "iterm allow: existing icons added" "$(<"$FAKE_PREFS")" "$CT_DIR/icons/two.png"
+_ct_iterm_allow_file "$CT_DIR/icons/one.png"
+lines=("${(@f)$(<"$FAKE_PREFS")}")
+eq "iterm allow: no duplicates" "${#lines}" "3"
+_ct_iterm_allow_file "/tmp/not-ct.png"
+hasnt "iterm allow: only ct's icons" "$(<"$FAKE_PREFS")" "/tmp/not-ct.png"
+ct iterm forget >/dev/null
+eq "iterm forget: only ct's entries removed" "$(<"$FAKE_PREFS")" "/somewhere/else.png"
+hasnt "iterm forget: config cleared" "$(<"$CT_DIR/config.zsh")" "CT_ITERM_ALLOW"
+[[ -z "${CT_ITERM_ALLOW-}" ]] && ok || bad "iterm forget: variable unset"
+unfunction defaults; rm -rf "$CT_DIR/icons" "$CT_DIR/config.zsh"
+
+# ── doctor ────────────────────────────────────────────────────────
+add-zsh-hook precmd _ct_precmd; add-zsh-hook preexec _ct_preexec
+plain "$(ct doctor 2>&1)"
+has   "doctor: runs" "$REPLY" "ct doctor"
+has   "doctor: hooks ok" "$REPLY" "precmd, preexec, chpwd, zshexit"
+has   "doctor: plain terminal explained" "$REPLY" "title, timer and history only"
+hasnt "doctor: no shell errors" "$REPLY" "command not found"
+add-zsh-hook -d precmd _ct_precmd; add-zsh-hook -d preexec _ct_preexec
+
+# ── plugin mode: generator found next to ct.zsh, data in CT_DIR ───
+out="$(zsh -f -c "
+  export HOME='$HOME' CT_DIR='$TMP/plugin-data'
+  source '$ROOT/ct.plugin.zsh' >/dev/null
+  _ct_gen && print -r -- \$REPLY
+  _ct_rgb deploy; print -r -- \$REPLY")"
+eq "plugin: generator next to ct.zsh" "${out%%$'\n'*}" "$ROOT/gen-icons.py"
+eq "plugin: colours work" "${out##*$'\n'}" "220;60;60"
+plain "$(zsh -f -c "export HOME='$HOME' CT_DIR='$TMP/plugin-data'; source '$ROOT/ct.plugin.zsh' >/dev/null; ct update")"
+has "plugin: update points to the plugin manager" "$REPLY" "plugin manager"
+
 # ── help and version ──────────────────────────────────────────────
 has "help" "$(ct help)" "ct go <name>"
 eq  "version" "$(ct version)" "ct $CT_VERSION"
