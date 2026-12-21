@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # $code is read inside the check strings (eval)
 # Installer tests: from a checkout, through a pipe (as with curl | bash), update,
 # custom CT_DIR and uninstall. Everything happens in a throw-away HOME.
 #   bash tests/test_install.sh
 set -uo pipefail
-# shellcheck disable=SC2034  # $code is read inside the check strings (eval)
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/ct-install-test.XXXXXX")"
